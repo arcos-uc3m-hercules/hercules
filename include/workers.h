@@ -78,6 +78,21 @@ extern pthread_cond_t global_run_snapshot_consumer_cond;
 extern pthread_mutex_t mutex_elasticity_monitor;
 extern pthread_cond_t cond_elasticity_monitor;
 
+typedef enum CommissioningState
+{
+	COMM_STATE_IDLE = 0,
+	COMM_STATE_PENDING = 1,
+	COMM_STATE_COMMITTING = 2,
+	COMM_STATE_CANCELLED = 3
+} CommissioningState;
+
+extern pthread_mutex_t server_ready_mutex;
+extern pthread_cond_t server_ready_cond;
+extern bool is_new_server_ready;
+extern CommissioningState commissioning_state;
+extern int32_t expected_commissioning_server_id;
+extern bool recheck_decommission_after_cancel;
+
 extern std::atomic<bool> comissioning_on;
 extern std::atomic<int> malleability_status;
 extern std::atomic<pid_t> active_commissioning_pid;
@@ -262,7 +277,7 @@ void *comissioning_stage(MalleabilityArgs *arguments);
 int decomissioning_stage(MalleabilityArgs *arguments, int id_server_to_remove);
 int handle_memory_pre_saturation(p_argv *arguments, int saturated_server_id);
 int handle_memory_saturation(p_argv *arguments, int saturated_server_id);
-int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id);
+int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id, bool evaluate_decommission);
 bool is_block_in_flight(const std::string &key, int32_t current_server_id);
 int32_t collect_active_rw_servers(imss_info *info, int32_t *active_server_ids);
 void finalize_decommission_on_surviving_server(p_argv *arguments);
@@ -337,6 +352,8 @@ int send_add_server_to_all_data_servers(ucp_worker_h ucp_worker, uint32_t thread
 void *move_blocks_2_server(void *th_argv);
 
 int preload_metadata_servers(const char *meta_hostfile);
+void terminate_commissioning_pid(pid_t cpid);
+int abort_active_commissioning_for_drain(bool schedule_decomm_recheck);
 void abort_active_commissioning();
 
 

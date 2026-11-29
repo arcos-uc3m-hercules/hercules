@@ -77,6 +77,8 @@ extern "C"
 
 	// Memory usage.
 	void init_memory_thresholds();
+	void get_storage_memory_state(int64_t *out_occupied_bytes, uint64_t *out_capacity_bytes, int *out_read_update, int *out_high_watermark);
+	void clear_memory_high_watermark();
 	double get_storage_usage_percentage();
 	uint32_t IncreaseMemoryOccupied(int64_t required_space);
 	int DecreaseMemoryOccupied(int64_t freed_space);

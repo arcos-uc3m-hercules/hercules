@@ -768,22 +768,23 @@ int getConfiguration(struct arguments *args)
 	}
 
 	const char *lower_bound_str = getenv("HERCULES_LOWER_BOUND_MALLEABILITY");
-	if (lower_bound_str == NULL)
+	if (lower_bound_str == NULL && cfg != NULL)
 	{
 		lower_bound_str = cfg_get(cfg, "LOWER_BOUND_MALLEABILITY");
 	}
-	args->lower_bound_servers = 0;
+	args->lower_bound_servers = 1;
 	if (lower_bound_str != NULL)
 	{
 		int parsed_lower_bound = 0;
-		if (is_valid_integer(lower_bound_str, &parsed_lower_bound) && parsed_lower_bound >= 0)
+		if (is_valid_integer(lower_bound_str, &parsed_lower_bound) && parsed_lower_bound >= 1)
 		{
 			args->lower_bound_servers = parsed_lower_bound;
 		}
 		else
 		{
-			fprintf(stderr, "WARNING: Invalid LOWER_BOUND_MALLEABILITY: '%s' (must be >= 0). Fallback to 0.\n", lower_bound_str);
-			args->lower_bound_servers = 0;
+			slog_warn("HERCULES_WARN_INVALID_LOWER_BOUND_MALLEABILITY: Invalid LOWER_BOUND_MALLEABILITY '%s' (must be >= 1). Fallback to 1.", lower_bound_str);
+			fprintf(stderr, "WARNING: Invalid LOWER_BOUND_MALLEABILITY: '%s' (must be >= 1). Fallback to 1.\n", lower_bound_str);
+			args->lower_bound_servers = 1;
 		}
 	}
 
@@ -1236,18 +1237,25 @@ void fill_malleability_params(struct arguments *args, struct cfg_struct *cfg)
 	}
 
 	// tolerance for performing a malleability decommissioning operation.
-	if (getenv("HERCULES_MALLEABILITY_DECOMMISSIONING_TOLERANCE") != NULL)
-		args->malleability_tolerance_decommissioning = atoi(getenv("HERCULES_MALLEABILITY_DECOMMISSIONING_TOLERANCE"));
-	else if (cfg_get(cfg, "MALLEABILITY_DECOMMISSIONING_TOLERANCE"))
-		args->malleability_tolerance_decommissioning = atoi(cfg_get(cfg, "MALLEABILITY_DECOMMISSIONING_TOLERANCE"));
-	else
-		// default value.
-		args->malleability_tolerance_decommissioning = DEFAULT_TOLERANCE_DECOMMISIONING;
-
-	if (args->malleability_tolerance_decommissioning < 0)
+	const char *decom_tol_str = getenv("HERCULES_MALLEABILITY_DECOMMISSIONING_TOLERANCE");
+	if (decom_tol_str == NULL && cfg != NULL)
 	{
-		fprintf(stderr, "WARNING: Invalid malleability decommissioning tolerance of %" PRId32 ", setting to %" PRId32 "\n", args->malleability_tolerance_decommissioning, DEFAULT_TOLERANCE_DECOMMISIONING);
-		args->malleability_tolerance_decommissioning = DEFAULT_TOLERANCE_DECOMMISIONING;
+		decom_tol_str = cfg_get(cfg, "MALLEABILITY_DECOMMISSIONING_TOLERANCE");
+	}
+	args->malleability_tolerance_decommissioning = DEFAULT_TOLERANCE_DECOMMISIONING;
+	if (decom_tol_str != NULL)
+	{
+		int temp_decom_tol = 0;
+		if (is_valid_integer(decom_tol_str, &temp_decom_tol) && temp_decom_tol >= 1)
+		{
+			args->malleability_tolerance_decommissioning = temp_decom_tol;
+		}
+		else
+		{
+			slog_warn("HERCULES_WARN_INVALID_MALLEABILITY_DECOMMISSIONING_TOLERANCE: Invalid MALLEABILITY_DECOMMISSIONING_TOLERANCE '%s' (must be >= 1), fallback to %" PRId32, decom_tol_str, DEFAULT_TOLERANCE_DECOMMISIONING);
+			fprintf(stderr, "WARNING: Invalid malleability decommissioning tolerance '%s' (must be >= 1), setting to %" PRId32 "\n", decom_tol_str, DEFAULT_TOLERANCE_DECOMMISIONING);
+			args->malleability_tolerance_decommissioning = DEFAULT_TOLERANCE_DECOMMISIONING;
+		}
 	}
 
 	// windows size or how many records are used to check the performance status.

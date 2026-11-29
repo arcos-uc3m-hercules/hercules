@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/limits.h>
 #include <map>
@@ -27,6 +28,7 @@
 #include <numeric>
 #include <pthread.h>
 #include <set>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <string>
@@ -117,6 +119,10 @@ pthread_mutex_t server_ready_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t server_ready_cond = PTHREAD_COND_INITIALIZER;
 bool is_new_server_ready = false;
 std::atomic<pid_t> active_commissioning_pid{0};
+CommissioningState commissioning_state = COMM_STATE_IDLE;
+int32_t expected_commissioning_server_id = -1;
+bool recheck_decommission_after_cancel = false;
+bool server_presaturated[MAX_SERVERS_PER_VIEW] = {false};
 
 // Preloaded metadata server hostnames.
 std::set<std::string> preloaded_metadata_servers;
@@ -212,21 +218,6 @@ int preload_metadata_servers(const char *meta_hostfile)
 	slog_debug("Preloaded %zu metadata server host(s) into memory from %s", preloaded_metadata_servers.size(), meta_hostfile);
 	pthread_mutex_unlock(&mutex_preloaded_metadata_servers);
 	return 0;
-}
-
-void abort_active_commissioning()
-{
-	pid_t cpid = active_commissioning_pid.exchange(0);
-	if (cpid > 0)
-	{
-		slog_malleability("Aborting active commissioning process PID %d", cpid);
-		kill(cpid, SIGTERM);
-		waitpid(cpid, NULL, WNOHANG);
-	}
-	clear_active_commissioning_start();
-	pthread_mutex_lock(&server_ready_mutex);
-	pthread_cond_signal(&server_ready_cond);
-	pthread_mutex_unlock(&server_ready_mutex);
 }
 
 void fill_temp_p_argv(const p_argv *src, p_argv *dest)
@@ -1379,7 +1370,8 @@ static size_t update_ips_list_locked(int id_server_to_remove, char **out_removed
 		num_elements_to_shift * sizeof(char *));
 	imss_info_struct->ips[imss_info_struct->num_storages] = NULL;
 
-	// Shift server_states alongside ips and mark the vacated tail slot as decommissioned.
+	// Shift server_states and server_presaturated alongside ips
+	// and mark the vacated tail slot as decommissioned.
 	if (num_elements_to_shift > 0 && id_server_to_remove < MAX_SERVERS_PER_VIEW)
 	{
 		size_t max_shift = (size_t)(MAX_SERVERS_PER_VIEW - id_server_to_remove - 1);
@@ -1387,10 +1379,14 @@ static size_t update_ips_list_locked(int id_server_to_remove, char **out_removed
 		memmove(&imss_info_struct->server_states[id_server_to_remove],
 			&imss_info_struct->server_states[id_server_to_remove + 1],
 			states_to_shift * sizeof(uint8_t));
+		memmove(&server_presaturated[id_server_to_remove],
+			&server_presaturated[id_server_to_remove + 1],
+			states_to_shift * sizeof(bool));
 	}
 	if (imss_info_struct->num_storages >= 0 && imss_info_struct->num_storages < MAX_SERVERS_PER_VIEW)
 	{
 		imss_info_struct->server_states[imss_info_struct->num_storages] = SERVER_DECOMMISSIONED;
+		server_presaturated[imss_info_struct->num_storages] = false;
 	}
 
 	// Keep metadata server TopologyViews aligned with compacted ips/server_states slot indices.
@@ -1463,6 +1459,10 @@ int handle_memory_pre_saturation(p_argv *arguments, int saturated_server_id)
 	slog_info("Proactive pre-saturation notification from server %d. Checking if early commissioning can be triggered.", saturated_server_id);
 	fprintf(stderr, "[Metadata Server] Proactive pre-saturation notification from server %d.\n", saturated_server_id);
 
+	pthread_mutex_lock(&mutex_malleability);
+	server_presaturated[saturated_server_id] = true;
+	pthread_mutex_unlock(&mutex_malleability);
+
 	struct arguments *cfg = arguments ? arguments->args : NULL;
 	if (cfg != NULL && cfg->malleability == MALLEABILITY_CONF_ENABLED && cfg->malleability_metric != MALLEABILITY_METRIC_BANDWIDTH)
 	{
@@ -1515,6 +1515,23 @@ int handle_memory_pre_saturation(p_argv *arguments, int saturated_server_id)
 	return 0;
 }
 
+/**
+ * @brief Counts active SERVER_ACTIVE_RW servers that are not pre-saturated.
+ */
+static int32_t count_healthy_rw_servers(const int32_t *active_server_ids, int32_t active_count)
+{
+	int32_t healthy_count = 0;
+	for (int32_t i = 0; i < active_count; i++)
+	{
+		int32_t sid = active_server_ids[i];
+		if (sid >= 0 && sid < MAX_SERVERS_PER_VIEW && !server_presaturated[sid])
+		{
+			healthy_count++;
+		}
+	}
+	return healthy_count;
+}
+
 int handle_memory_saturation(p_argv *arguments, int saturated_server_id)
 {
 	imss_info *imss_info_struct = curr_global_imss_info;
@@ -1535,11 +1552,14 @@ int handle_memory_saturation(p_argv *arguments, int saturated_server_id)
 	pthread_mutex_lock(&mutex_malleability);
 
 	imss_info_struct->server_states[saturated_server_id] = SERVER_READ_UPDATE;
+	server_presaturated[saturated_server_id] = true;
 	slog_warn("Server %d transitioned to SERVER_READ_UPDATE (read-update mode).", saturated_server_id);
 	fprintf(stderr, "[Metadata Server] Server %d transitioned to SERVER_READ_UPDATE (read-update mode).\n", saturated_server_id);
 
 	int32_t active_server_ids[MAX_SERVERS_PER_VIEW];
 	int32_t active_count = collect_active_rw_servers(imss_info_struct, active_server_ids);
+	int32_t healthy_rw_count = count_healthy_rw_servers(active_server_ids, active_count);
+	int total_current_servers = imss_info_struct->num_storages;
 
 	if (active_count > 0)
 	{
@@ -1564,9 +1584,14 @@ int handle_memory_saturation(p_argv *arguments, int saturated_server_id)
 	struct arguments *cfg = arguments ? arguments->args : NULL;
 	if (cfg != NULL && cfg->malleability == MALLEABILITY_CONF_ENABLED && cfg->malleability_metric != MALLEABILITY_METRIC_BANDWIDTH)
 	{ // for memory and hybrid metrics we can commission a new server to compensate the
-		// server in read-only state.
-		int total_current_servers = imss_info_struct->num_storages;
-		if (cfg->upper_bound_servers == 0 || total_current_servers < cfg->upper_bound_servers)
+		// server in read-only state when no healthy non-presaturated RW server
+		// can absorb writes.
+		if (healthy_rw_count > 0)
+		{
+			slog_info("[Metadata Server] Skipping hard-saturation commissioning for server %d: %" PRId32 " healthy non-presaturated ACTIVE_RW server(s) available.", saturated_server_id, healthy_rw_count);
+			fprintf(stderr, "[Metadata Server] Skipping hard-saturation commissioning for server %d: %" PRId32 " healthy non-presaturated ACTIVE_RW server(s) available.\n", saturated_server_id, healthy_rw_count);
+		}
+		else if (cfg->upper_bound_servers == 0 || total_current_servers < cfg->upper_bound_servers)
 		{
 			bool expected = false;
 			if (active_commissioning_pid.load() == 0 && comissioning_on.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
@@ -1747,7 +1772,7 @@ int reset_local_server_read_update_state(int server_id)
 	return 0;
 }
 
-int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id)
+int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id, bool evaluate_decommission)
 {
 	if (arguments == NULL || arguments->args == NULL)
 	{
@@ -1775,16 +1800,26 @@ int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id)
 	int32_t active_count = 0;
 	int32_t total_storages = 0;
 	bool was_read_update = false;
+	bool any_presaturated = false;
 
 	ucp_ep_h eps_snap[MAX_SERVERS_PER_VIEW] = {NULL};
 	pthread_mutex_lock(&mutex_malleability);
 
 	was_read_update = (imss_info_struct->server_states[unsaturated_server_id] == SERVER_READ_UPDATE);
 	imss_info_struct->server_states[unsaturated_server_id] = SERVER_ACTIVE_RW;
+	server_presaturated[unsaturated_server_id] = false;
 
 	int32_t active_server_ids[MAX_SERVERS_PER_VIEW];
 	active_count = collect_active_rw_servers(imss_info_struct, active_server_ids);
 	total_storages = imss_info_struct->num_storages;
+	for (int32_t i = 0; i < total_storages && i < MAX_SERVERS_PER_VIEW; i++)
+	{
+		if (server_presaturated[i])
+		{
+			any_presaturated = true;
+			break;
+		}
+	}
 
 	if (was_read_update)
 	{
@@ -1837,49 +1872,62 @@ int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id)
 	}
 
 	int32_t min_servers_allowed = (cfg->lower_bound_servers > 1) ? cfg->lower_bound_servers : 1;
-	if (cfg->malleability == MALLEABILITY_CONF_ENABLED && cfg->malleability_metric != MALLEABILITY_METRIC_BANDWIDTH && total_storages > min_servers_allowed)
+	// Only monitor-driven notifications (evaluate_decommission == true)
+	// cancel pending commissioning or launch scale-down;
+	// immediate READ_UPDATE recovery on an unlink only restores ACTIVE_RW.
+	if (evaluate_decommission && cfg->malleability == MALLEABILITY_CONF_ENABLED && cfg->malleability_metric != MALLEABILITY_METRIC_BANDWIDTH)
 	{
-		if (active_count == total_storages)
-		{ // if all servers are in RW state, we can remove an unsaturated server.
-			bool expected = false;
-			if (active_commissioning_pid.load() == 0 && comissioning_on.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+		if (active_count == total_storages && !any_presaturated && active_commissioning_pid.load() > 0)
+		{
+			if (abort_active_commissioning_for_drain(total_storages > min_servers_allowed) == 1)
 			{
-				MalleabilityArgs *th_args = fill_malleability_args(arguments);
-				if (th_args == NULL)
+				return 0;
+			}
+		}
+		if (total_storages > min_servers_allowed)
+		{
+			if (active_count == total_storages)
+			{ // if all servers are in RW state, we can remove an unsaturated server.
+				bool expected = false;
+				if (active_commissioning_pid.load() == 0 && comissioning_on.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
 				{
-					slog_error("HERCULES_ERR_MEM_DECOM_EVAL_NULL_ARGS: failed to allocate MalleabilityArgs");
-					fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_NULL_ARGS: failed to allocate MalleabilityArgs\n");
-					comissioning_on.store(false, std::memory_order_release);
-					return -1;
-				}
+					MalleabilityArgs *th_args = fill_malleability_args(arguments);
+					if (th_args == NULL)
+					{
+						slog_error("HERCULES_ERR_MEM_DECOM_EVAL_NULL_ARGS: failed to allocate MalleabilityArgs");
+						fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_NULL_ARGS: failed to allocate MalleabilityArgs\n");
+						comissioning_on.store(false, std::memory_order_release);
+						return -1;
+					}
 
-				pthread_t decom_eval_thread;
-				if (pthread_create(&decom_eval_thread, NULL, run_memory_decommission_evaluation, (void *)th_args) != 0)
-				{
-					perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
-					slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
-					fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE\n");
-					comissioning_on.store(false, std::memory_order_release);
-					free(th_args);
-					return -1;
+					pthread_t decom_eval_thread;
+					if (pthread_create(&decom_eval_thread, NULL, run_memory_decommission_evaluation, (void *)th_args) != 0)
+					{
+						perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+						slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+						fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE\n");
+						comissioning_on.store(false, std::memory_order_release);
+						free(th_args);
+						return -1;
+					}
+					if (pthread_detach(decom_eval_thread) != 0)
+					{
+						perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH");
+						slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH");
+						fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH\n");
+					}
 				}
-				if (pthread_detach(decom_eval_thread) != 0)
+				else
 				{
-					perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH");
-					slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH");
-					fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_DETACH\n");
+					slog_info("[Metadata Server] Memory scale-down evaluation skipped: another malleability task is active (comissioning_on=%d, active_pid=%d).", comissioning_on.load(std::memory_order_acquire), active_commissioning_pid.load());
+					fprintf(stderr, "[Metadata Server] Memory scale-down evaluation skipped: another malleability task is active.\n");
 				}
 			}
 			else
 			{
-				slog_info("[Metadata Server] Memory scale-down evaluation skipped: another malleability task is active (comissioning_on=%d, active_pid=%d).", comissioning_on.load(std::memory_order_acquire), active_commissioning_pid.load());
-				fprintf(stderr, "[Metadata Server] Memory scale-down evaluation skipped: another malleability task is active.\n");
+				slog_info("[Metadata Server] Memory scale-down skipped: only %d/%d servers are SERVER_ACTIVE_RW.", active_count, total_storages);
+				fprintf(stderr, "[Metadata Server] Memory scale-down skipped: only %d/%d servers are SERVER_ACTIVE_RW.\n", active_count, total_storages);
 			}
-		}
-		else
-		{
-			slog_info("[Metadata Server] Memory scale-down skipped: only %d/%d servers are SERVER_ACTIVE_RW.", active_count, total_storages);
-			fprintf(stderr, "[Metadata Server] Memory scale-down skipped: only %d/%d servers are SERVER_ACTIVE_RW.\n", active_count, total_storages);
 		}
 	}
 
@@ -2612,7 +2660,12 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 	id_server_to_modify = new_server_id;
 
 	auto comm_start_time = std::chrono::steady_clock::now();
+	pthread_mutex_lock(&server_ready_mutex);
 	is_new_server_ready = false;
+	commissioning_state = COMM_STATE_IDLE;
+	expected_commissioning_server_id = -1;
+	recheck_decommission_after_cancel = false;
+	pthread_mutex_unlock(&server_ready_mutex);
 
 	// First look for a free (decommissioned) host in the initial pre-allocated host list
 	// before requesting a new node from Slurm.
@@ -2854,10 +2907,22 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 		snprintf(str_meta_pid, sizeof(str_meta_pid), "%d", getpid());
 
 		// Fork child process to run slurm_data_server.sh with the exclude list in the background
+		pthread_mutex_lock(&server_ready_mutex);
+		is_new_server_ready = false;
+		commissioning_state = COMM_STATE_PENDING;
+		expected_commissioning_server_id = new_server_id;
+		recheck_decommission_after_cancel = false;
+		pthread_mutex_unlock(&server_ready_mutex);
+
 		record_commissioning_start(new_server_id, comm_start_time);
 		pid_t pid = fork();
 		if (pid == -1)
 		{
+			pthread_mutex_lock(&server_ready_mutex);
+			commissioning_state = COMM_STATE_IDLE;
+			expected_commissioning_server_id = -1;
+			recheck_decommission_after_cancel = false;
+			pthread_mutex_unlock(&server_ready_mutex);
 			clear_commissioning_start(new_server_id);
 			slog_error("HERCULES_ERR_FORK_SLURM_COMISSIONING: failed to fork for server %d", new_server_id);
 			perror("HERCULES_ERR_FORK_SLURM_COMISSIONING");
@@ -2867,7 +2932,9 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 		}
 		else if (pid == 0)
 		{
-			// Child process: execute slurm_data_server.sh
+			// Child process: isolate in its own process group
+			// so drain cancellation revokes salloc cleanly.
+			setpgid(0, 0);
 			execl(script_path, script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
 			execlp("bash", "bash", script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
 			char error_msg[256] = {'\0'};
@@ -2878,8 +2945,29 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 		}
 		else
 		{
-			active_commissioning_pid.store(pid);
-			slog_malleability("Slurm data server script spawned with PID %d for server ID %d (excluded: %s, meta PID: %s)", pid, new_server_id, exclude_nodes_str.c_str(), str_meta_pid);
+			// Ensure the child's process group exists from the parent
+			// side before any drain or shutdown signal arrives.
+			setpgid(pid, pid);
+			// Re-check commissioning_state before publishing the PID
+			// to close the race window if cancel or shutdown ran mid-fork().
+			pthread_mutex_lock(&server_ready_mutex);
+			bool still_pending = (commissioning_state == COMM_STATE_PENDING);
+			if (still_pending)
+			{
+				active_commissioning_pid.store(pid);
+			}
+			pthread_mutex_unlock(&server_ready_mutex);
+
+			if (!still_pending)
+			{
+				// Already cancelled during fork(): kill the untracked
+				// child tree right away instead of leaving an orphan salloc.
+				terminate_commissioning_pid(pid);
+			}
+			else
+			{
+				slog_malleability("Slurm data server script spawned with PID %d for server ID %d (excluded: %s, meta PID: %s)", pid, new_server_id, exclude_nodes_str.c_str(), str_meta_pid);
+			}
 			// Do NOT call blocking waitpid here; salloc runs in foreground to keep allocation active.
 		}
 	}
@@ -2914,31 +3002,61 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 	ts.tv_sec += 600; // 10-minute timeout for Slurm allocation or node boot
 
 	int wait_rc = 0;
-	while (!is_new_server_ready && wait_rc == 0 && !global_finish_threads)
+	while (!is_new_server_ready && commissioning_state != COMM_STATE_CANCELLED && wait_rc == 0 && !global_finish_threads)
 	{
 		wait_rc = pthread_cond_timedwait(&server_ready_cond, &server_ready_mutex, &ts);
 	}
 
-	if ((wait_rc == ETIMEDOUT && !is_new_server_ready) || global_finish_threads)
+	if (commissioning_state == COMM_STATE_CANCELLED || (wait_rc == ETIMEDOUT && !is_new_server_ready) || global_finish_threads)
 	{
+		bool was_cancelled = (commissioning_state == COMM_STATE_CANCELLED);
+		// Registers whether cancellation came from a memory
+		// drain with removable extra servers (false on shutdown,
+		// timeout, or min_servers_allowed).
+		bool do_recheck = recheck_decommission_after_cancel;
+		commissioning_state = COMM_STATE_IDLE;
+		expected_commissioning_server_id = -1;
+		recheck_decommission_after_cancel = false;
+		is_new_server_ready = false;
+		pthread_mutex_unlock(&server_ready_mutex);
+
 		if (global_finish_threads)
 		{
 			slog_malleability("Server shutdown in progress. Aborting commissioning of server %d", new_server_id);
 		}
-		else
+		else if (!was_cancelled)
 		{
 			slog_error("Timed out waiting for new server %d to connect via SETSERVER", new_server_id);
 			fprintf(stderr, "Timed out waiting for new server %d to connect via SETSERVER\n", new_server_id);
+			abort_active_commissioning();
 		}
-		pthread_mutex_unlock(&server_ready_mutex);
-		abort_active_commissioning();
 		clear_commissioning_start(new_server_id);
+		if (was_cancelled && do_recheck && !global_finish_threads)
+		{
+			// Run a thread to evaluate if decommissioning
+			// is required due the commissioning was
+			// canceled.
+			slog_malleability("Pending commissioning cancelled cleanly; launching scale-down re-evaluation.");
+			fprintf(stderr, "[Metadata Server] Pending commissioning cancelled; evaluating memory scale-down.\n");
+			pthread_t decom_eval_thread;
+			if (pthread_create(&decom_eval_thread, NULL, run_memory_decommission_evaluation, (void *)arguments) == 0)
+			{
+				pthread_detach(decom_eval_thread);
+				return NULL;
+			}
+			perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+			slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+			fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE\n");
+		}
 		comissioning_on.store(false, std::memory_order_release);
 		free(arguments);
 		return NULL;
 	}
 
 	is_new_server_ready = false;
+	commissioning_state = COMM_STATE_IDLE;
+	expected_commissioning_server_id = -1;
+	recheck_decommission_after_cancel = false;
 	active_commissioning_pid.store(0);
 	comissioning_on.store(false, std::memory_order_release);
 	slog_malleability("Signal received: server %d is ready and active.", new_server_id);
@@ -7193,6 +7311,7 @@ static int register_single_data_server(p_argv *arguments, int server_id_request,
 	id_server_to_modify = server_id_request;
 	last_malleability_action = MALLEABILITY_ACTION_COMMISSION;
 	imss_info_struct->server_states[server_id_request] = SERVER_ACTIVE_RW;
+	server_presaturated[server_id_request] = false;
 	int32_t active_server_ids[MAX_SERVERS_PER_VIEW];
 	int32_t active_count = collect_active_rw_servers(imss_info_struct, active_server_ids);
 	if (active_count > 0)
@@ -7227,6 +7346,18 @@ static int register_single_data_server(p_argv *arguments, int server_id_request,
 	fprintf(stderr, "Ending request %s\n", raw_req);
 
 	return 0;
+}
+
+static void abort_committing_setserver_state(void)
+{
+	pthread_mutex_lock(&server_ready_mutex);
+	if (commissioning_state == COMM_STATE_COMMITTING)
+	{
+		commissioning_state = COMM_STATE_CANCELLED;
+		recheck_decommission_after_cancel = false;
+		pthread_cond_signal(&server_ready_cond);
+	}
+	pthread_mutex_unlock(&server_ready_mutex);
 }
 
 static void drain_pending_setserver_registrations_locked(p_argv *arguments)
@@ -7400,7 +7531,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 	{
 		int unsaturated_server_id = -1;
 		float usage_pct = 0.0f;
-		int parsed = sscanf(req, "%*s %d %f", &unsaturated_server_id, &usage_pct);
+		int eval_decommission = 1;
+		int parsed = sscanf(req, "%*s %d %f %d", &unsaturated_server_id, &usage_pct, &eval_decommission);
 		if (parsed < 2)
 		{
 			slog_error("HERCULES_ERR_MEMORY_UNSATURATED_PARSE: Malformed request: %s", req);
@@ -7408,11 +7540,13 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 			return -1;
 		}
 
-		slog_info("[Metadata Server] Unsaturated data server notification: ID %d (%.2f%% memory used). Restoring ACTIVE_RW.", unsaturated_server_id, usage_pct);
-		fprintf(stderr, "[Metadata Server] Unsaturated data server notification: ID %d (%.2f%% memory used). Restoring ACTIVE_RW.\n", unsaturated_server_id, usage_pct);
+		slog_info("[Metadata Server] Unsaturated data server notification: ID %d (%.2f%% memory used, eval_decommission=%d).", unsaturated_server_id, usage_pct, eval_decommission);
+		fprintf(stderr, "[Metadata Server] Unsaturated data server notification: ID %d (%.2f%% memory used, eval_decommission=%d).\n", unsaturated_server_id, usage_pct, eval_decommission);
 
 		SendConfirmationMessage(arguments, MSG_OK_OP);
-		handle_memory_unsaturated(arguments, unsaturated_server_id);
+		// eval_decommission == 1 checks for decommissioning,
+		// if 0 then only changes to SERVER_ACTIVE_RW
+		handle_memory_unsaturated(arguments, unsaturated_server_id, eval_decommission != 0);
 		return 0;
 	}
 
@@ -7631,10 +7765,37 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 
 		pthread_mutex_lock(&setserver_registration_mutex);
 
+		bool is_dynamic_slurm_commit = false;
+		if (slurm_alloc_sec >= 0.0)
+		{
+			pthread_mutex_lock(&server_ready_mutex);
+			if (commissioning_state == COMM_STATE_PENDING && server_id_request == expected_commissioning_server_id)
+			{
+				commissioning_state = COMM_STATE_COMMITTING;
+				active_commissioning_pid.store(0);
+				is_dynamic_slurm_commit = true;
+				pthread_mutex_unlock(&server_ready_mutex);
+			}
+			else
+			{
+				int cur_state = (int)commissioning_state;
+				int32_t exp_id = expected_commissioning_server_id;
+				pthread_mutex_unlock(&server_ready_mutex);
+				pthread_mutex_unlock(&setserver_registration_mutex);
+				slog_warn("Rejecting late/stale SETSERVER for server %d (%s): commissioning_state=%d, expected_id=%d", server_id_request, uri_, cur_state, exp_id);
+				fprintf(stderr, "[Metadata Server] Rejecting late/stale SETSERVER for server %d (%s): commissioning_state=%d, expected_id=%d\n", server_id_request, uri_, cur_state, exp_id);
+				return 0;
+			}
+		}
+
 		if (curr_global_imss_info != NULL && curr_global_imss_info->num_storages >= MAX_SERVERS_PER_VIEW)
 		{
 			slog_error("HERCULES_ERR_STAT_WORKER_CLUSTER_FULL: Cannot add server %s (id=%d). MAX_SERVERS_PER_VIEW (%d) reached (current storages=%d).", uri_, server_id_request, MAX_SERVERS_PER_VIEW, curr_global_imss_info->num_storages);
 			fprintf(stderr, "HERCULES_ERR_STAT_WORKER_CLUSTER_FULL: Cannot add server %s (id=%d). MAX_SERVERS_PER_VIEW (%d) reached (current storages=%d).\n", uri_, server_id_request, MAX_SERVERS_PER_VIEW, curr_global_imss_info->num_storages);
+			if (is_dynamic_slurm_commit)
+			{
+				abort_committing_setserver_state();
+			}
 			pthread_mutex_unlock(&setserver_registration_mutex);
 			return -1;
 		}
@@ -7672,6 +7833,10 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 			}
 			slog_error("HERCULES_ERR_STAT_WORKER_SLOT_COLLISION: SETSERVER id=%d (%s) collides with registered host %s", server_id_request, uri_, existing_host ? existing_host : "<null>");
 			fprintf(stderr, "HERCULES_ERR_STAT_WORKER_SLOT_COLLISION: SETSERVER id=%d (%s) collides with registered host %s\n", server_id_request, uri_, existing_host ? existing_host : "<null>");
+			if (is_dynamic_slurm_commit)
+			{
+				abort_committing_setserver_state();
+			}
 			pthread_mutex_unlock(&setserver_registration_mutex);
 			return -1;
 		}
@@ -7680,6 +7845,10 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 		if (reg_ret == 0)
 		{
 			drain_pending_setserver_registrations_locked(arguments);
+		}
+		else if (is_dynamic_slurm_commit)
+		{
+			abort_committing_setserver_state();
 		}
 		pthread_mutex_unlock(&setserver_registration_mutex);
 		return reg_ret;

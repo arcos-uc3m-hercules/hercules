@@ -14,8 +14,10 @@
 #include <errno.h>
 #include <pthread.h>
 #include <set>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
 
 extern struct arguments args;
 
@@ -1038,12 +1040,17 @@ void *ElasticityMonitor(void *th_argv)
 			interval_ms = 1000;
 		}
 
+		bool mem_decomm_enabled = (mall_mode == MALLEABILITY_CONF_ENABLED && (mall_metric == MALLEABILITY_METRIC_MEMORY || mall_metric == MALLEABILITY_METRIC_HYBRID));
+		int32_t required_low_ticks = arguments->args->malleability_tolerance_decommissioning;
+		int32_t min_servers_allowed = arguments->args->lower_bound_servers;
+		int32_t consecutive_low_ticks = 0;
+
 		// Precompute the relative timespec offset once.
 		struct timespec interval_ts;
 		interval_ts.tv_sec = interval_ms / MS_PER_SEC;
 		interval_ts.tv_nsec = (long)(interval_ms % MS_PER_SEC) * NS_PER_MS;
-		slog_info("ElasticityMonitor (storage) started on server %d (interval_ms=%" PRId32 ", mode=%d, metric=%d)", arguments->args->id, interval_ms, mall_mode, mall_metric);
-		fprintf(stderr, "ElasticityMonitor (storage) started on server %d (interval_ms=%" PRId32 ", mode=%d, metric=%d)\n", arguments->args->id, interval_ms, mall_mode, mall_metric);
+		slog_info("ElasticityMonitor (storage) started on server %d (interval_ms=%" PRId32 ", mode=%d, metric=%d, decomm_tolerance=%" PRId32 ")", arguments->args->id, interval_ms, mall_mode, mall_metric, required_low_ticks);
+		fprintf(stderr, "ElasticityMonitor (storage) started on server %d (interval_ms=%" PRId32 ", mode=%d, metric=%d, decomm_tolerance=%" PRId32 ")\n", arguments->args->id, interval_ms, mall_mode, mall_metric, required_low_ticks);
 
 		for (;;)
 		{
@@ -1074,10 +1081,13 @@ void *ElasticityMonitor(void *th_argv)
 				break;
 			}
 
-			// Read storage usage.
-			int64_t occupied_bytes = quantity_occupied;
-			uint64_t capacity_bytes = max_storage_size;
-			int read_update_state = is_server_read_update;
+			// Read storage usage atomically under mutex_quantity_occupied.
+			int64_t occupied_bytes = 0;
+			uint64_t capacity_bytes = 0;
+			int read_update_state = 0;
+			int high_watermark = 0;
+			get_storage_memory_state(&occupied_bytes, &capacity_bytes, &read_update_state, &high_watermark);
+			const int current_server_id = SERVER_ID.load(std::memory_order_acquire);
 			double usage_pct = (capacity_bytes > 0) ? (static_cast<double>(occupied_bytes) * 100.0 / static_cast<double>(capacity_bytes)) : 0.0;
 
 			time_t now_sec = time(NULL);
@@ -1088,8 +1098,40 @@ void *ElasticityMonitor(void *th_argv)
 				strftime(ts_buf, sizeof(ts_buf), "%a %b %d %H:%M:%S %Y", &tm_now);
 			}
 
-			fprintf(stderr, "[%s] Storage monitor: server_id=%d, hostname=%s, occupied_bytes=%" PRId64 ", capacity_bytes=%" PRIu64 ", usage_pct=%.2f%%, read_update=%d\n", ts_buf, arguments->args->id, arguments->args->data_hostname, occupied_bytes, capacity_bytes, usage_pct, read_update_state);
-			slog_debug("Storage monitor: server_id=%d, hostname=%s, occupied_bytes=%" PRId64 ", capacity_bytes=%" PRIu64 ", usage_pct=%.2f%%, read_update=%d", arguments->args->id, arguments->args->data_hostname, occupied_bytes, capacity_bytes, usage_pct, read_update_state);
+			fprintf(stderr, "[%s] Storage monitor: server_id=%d, hostname=%s, occupied_bytes=%" PRId64 ", capacity_bytes=%" PRIu64 ", usage_pct=%.2f%%, read_update=%d\n", ts_buf, current_server_id, arguments->args->data_hostname, occupied_bytes, capacity_bytes, usage_pct, read_update_state);
+			slog_debug("Storage monitor: server_id=%d, hostname=%s, occupied_bytes=%" PRId64 ", capacity_bytes=%" PRIu64 ", usage_pct=%.2f%%, read_update=%d", current_server_id, arguments->args->data_hostname, occupied_bytes, capacity_bytes, usage_pct, read_update_state);
+
+			if (mem_decomm_enabled)
+			{
+				if (decommissioning_active.load(std::memory_order_acquire) || read_update_state != 0 || capacity_bytes == 0)
+				{
+					consecutive_low_ticks = 0;
+					continue;
+				}
+
+				bool has_removable_servers = ((int32_t)number_storage_servers.load(std::memory_order_acquire) > min_servers_allowed);
+				if (occupied_bytes <= memory_threshold_low_bytes && (has_removable_servers || high_watermark != 0))
+				{
+					consecutive_low_ticks++;
+					if (consecutive_low_ticks >= required_low_ticks)
+					{
+						slog_info("[Server %d] Sustained low memory for %" PRId32 " tick(s): %.2f%% (<= %d%%). Requesting scale-down evaluation.", current_server_id, consecutive_low_ticks, usage_pct, memory_threshold_low);
+						fprintf(stderr, "[Server %d] Sustained low memory for %" PRId32 " tick(s): %.2f%% (<= %d%%). Requesting scale-down evaluation.\n", current_server_id, consecutive_low_ticks, usage_pct, memory_threshold_low);
+						// Notifies to the HMM this server has been unsaturated for a while.
+						char notify_msg[REQUEST_SIZE] = {0};
+						snprintf(notify_msg, sizeof(notify_msg), "%s %d %.2f 1", MSG_MEMORY_UNSATURATED, current_server_id, usage_pct);
+						send_meta_req_sync(notify_msg, 0);
+						clear_memory_high_watermark();
+						// Reset acts as a required_low_ticks cooldown before re-evaluating
+						//  if metadata vetoes decommissioning.
+						consecutive_low_ticks = 0;
+					}
+				}
+				else
+				{
+					consecutive_low_ticks = 0;
+				}
+			}
 		}
 
 		slog_info("Ending ElasticityMonitor (storage) thread on server %d.", arguments->args->id);
@@ -1966,8 +2008,9 @@ static void evaluate_memory_decommission_locked(MalleabilityArgs *malleability_a
 }
 
 /**
- * @brief Asynchronous metadata worker that evaluates cluster storage usage after unsaturation
- *        and decommissions the least-loaded server if admission checks pass.
+ * @brief Asynchronous metadata worker that evaluates cluster storage
+ * usage after unsaturation and decommissions the least-loaded server
+ * if admission checks pass.
  *
  * @param th_argv MalleabilityArgs.
  * @return Always returns NULL upon thread exit.
@@ -2633,4 +2676,70 @@ void log_server_connection_timing(int server_id, const char *hostname, std::chro
 			slog_info("INITIAL_SERVERS_SUMMARY,%d,%.4f,%.4f", summary_expected, summary_total_wall, since_startup_sec);
 		}
 	}
+}
+
+/**
+ * @brief Terminates an in-flight Slurm commissioning child and its process group cleanly.
+ */
+void terminate_commissioning_pid(pid_t cpid)
+{
+	if (cpid <= 0)
+	{
+		return;
+	}
+	// Negative PID targets the whole process group (PGID == cpid) 
+	// created via setpgid so slurm_data_server.sh, salloc, and srun 
+	// exit together and Slurm revokes the allocation without orphans.
+	if (kill(-cpid, SIGTERM) < 0 && errno == ESRCH)
+	{
+		// Fallback if the child exited or has not joined its own process group yet.
+		kill(cpid, SIGTERM);
+	}
+	waitpid(cpid, NULL, WNOHANG);
+}
+
+/**
+ * @brief Cancels a pending Slurm commissioning only before SETSERVER begins committing the server.
+ * @return 1 if cancelled, 0 if no cancellable pending Slurm commissioning exists.
+ */
+int abort_active_commissioning_for_drain(bool schedule_decomm_recheck)
+{
+	pthread_mutex_lock(&server_ready_mutex);
+	if (commissioning_state != COMM_STATE_PENDING || is_new_server_ready || active_commissioning_pid.load() <= 0)
+	{
+		pthread_mutex_unlock(&server_ready_mutex);
+		return 0;
+	}
+	commissioning_state = COMM_STATE_CANCELLED;
+	recheck_decommission_after_cancel = schedule_decomm_recheck;
+	pid_t cpid = active_commissioning_pid.exchange(0);
+	int32_t cancelled_id = expected_commissioning_server_id;
+	pthread_cond_signal(&server_ready_cond);
+	pthread_mutex_unlock(&server_ready_mutex);
+
+	slog_malleability("Cancelled pending Slurm commissioning for server %d (PID %d) after memory drain.", cancelled_id, cpid);
+	fprintf(stderr, "[Metadata Server] Cancelled pending Slurm commissioning for server %d (PID %d) after memory drain.\n", cancelled_id, cpid);
+	terminate_commissioning_pid(cpid);
+	clear_active_commissioning_start();
+	return 1;
+}
+
+void abort_active_commissioning()
+{
+	pthread_mutex_lock(&server_ready_mutex);
+	pid_t cpid = active_commissioning_pid.exchange(0);
+	if (commissioning_state == COMM_STATE_PENDING)
+	{
+		commissioning_state = COMM_STATE_CANCELLED;
+	}
+	recheck_decommission_after_cancel = false;
+	pthread_cond_signal(&server_ready_cond);
+	pthread_mutex_unlock(&server_ready_mutex);
+
+	if (cpid > 0)
+	{
+		slog_malleability("Aborting active commissioning process PID %d", cpid);
+		terminate_commissioning_pid(cpid);
+	}
+	clear_active_commissioning_start();
 }

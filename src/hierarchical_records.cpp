@@ -783,6 +783,42 @@ extern "C"
 		memory_saturation_bytes = static_cast<int64_t>((max_storage_size * 99ULL) / 100);
 	}
 
+	/**
+	 * @brief Captures a consistent state of storage occupancy and saturation flags
+	 * under mutex_quantity_occupied.
+	 */
+	void get_storage_memory_state(int64_t *out_occupied_bytes, uint64_t *out_capacity_bytes, int *out_read_update, int *out_high_watermark)
+	{
+		pthread_mutex_lock(&mutex_quantity_occupied);
+		if (out_occupied_bytes != NULL)
+		{
+			*out_occupied_bytes = quantity_occupied;
+		}
+		if (out_capacity_bytes != NULL)
+		{
+			*out_capacity_bytes = max_storage_size;
+		}
+		if (out_read_update != NULL)
+		{
+			*out_read_update = is_server_read_update;
+		}
+		if (out_high_watermark != NULL)
+		{
+			*out_high_watermark = notified_memory_high_watermark;
+		}
+		pthread_mutex_unlock(&mutex_quantity_occupied);
+	}
+
+	/**
+	 * @brief Clears the high-watermark latch after ElasticityMonitor notifies sustained low memory.
+	 */
+	void clear_memory_high_watermark()
+	{
+		pthread_mutex_lock(&mutex_quantity_occupied);
+		notified_memory_high_watermark = 0;
+		pthread_mutex_unlock(&mutex_quantity_occupied);
+	}
+
 	int64_t get_size()
 	{
 		return max_storage_size;
@@ -858,8 +894,8 @@ extern "C"
 		int ret = 1;
 		bool send_pre_sat = false;
 		bool send_sat = false;
-		int64_t occupied_snapshot = 0;
-		uint64_t max_size_snapshot = 0;
+		int64_t occupied_val = 0;
+		uint64_t max_size_val = 0;
 
 		pthread_mutex_lock(&mutex_quantity_occupied);
 		if (is_server_read_update)
@@ -878,7 +914,7 @@ extern "C"
 		{
 			quantity_occupied = quantity_occupied + required_space;
 			slog_debug("memory occupied=%ld/%ld, required_space=%lu", quantity_occupied, max_storage_size, required_space);
-			if (SERVER_TYPE == TYPE_DATA_SERVER && max_storage_size > 0 && (!notified_memory_commission || !notified_memory_saturation))
+			if (SERVER_TYPE == TYPE_DATA_SERVER && (!notified_memory_commission || !notified_memory_saturation))
 			{
 				if (!notified_memory_commission && quantity_occupied >= memory_threshold_high_bytes)
 				{
@@ -893,8 +929,8 @@ extern "C"
 				}
 				if (send_pre_sat || send_sat)
 				{
-					occupied_snapshot = quantity_occupied;
-					max_size_snapshot = max_storage_size;
+					occupied_val = quantity_occupied;
+					max_size_val = max_storage_size;
 				}
 			}
 		}
@@ -903,7 +939,7 @@ extern "C"
 		if (send_pre_sat || send_sat)
 		{
 			const int current_server_id = SERVER_ID.load(std::memory_order_acquire);
-			const double usage_pct = static_cast<double>(occupied_snapshot) * 100.0 / static_cast<double>(max_size_snapshot);
+			const double usage_pct = static_cast<double>(occupied_val) * 100.0 / static_cast<double>(max_size_val);
 			if (send_pre_sat)
 			{
 				slog_warn("[Server %d] Proactive memory high threshold reached: %.2f%% (threshold=%d%%). Requesting early commissioning.", current_server_id, usage_pct, memory_threshold_high);
@@ -936,8 +972,8 @@ extern "C"
 		int ret = 1;
 		bool send_unsat = false;
 		bool was_saturated = false;
-		int64_t occupied_snapshot = 0;
-		uint64_t max_size_snapshot = 0;
+		int64_t occupied_val = 0;
+		uint64_t max_size_val = 0;
 
 		pthread_mutex_lock(&mutex_quantity_occupied);
 		if (quantity_occupied - freed_space < 0)
@@ -950,22 +986,25 @@ extern "C"
 		{
 			quantity_occupied = quantity_occupied - freed_space;
 			slog_debug("memory occupied=%lu GB, freed_space=%lu", quantity_occupied / GB, freed_space);
-			if (SERVER_TYPE == TYPE_DATA_SERVER && max_storage_size > 0 && (notified_memory_commission || notified_memory_saturation || is_server_read_update || notified_memory_high_watermark))
+			if (SERVER_TYPE == TYPE_DATA_SERVER && (notified_memory_commission || notified_memory_saturation || is_server_read_update))
 			{
 				if (notified_memory_commission && quantity_occupied < memory_threshold_high_bytes)
 				{
 					notified_memory_commission = 0;
 				}
-				if ((notified_memory_saturation || is_server_read_update || notified_memory_high_watermark) && quantity_occupied <= memory_threshold_low_bytes)
+				// Only hard saturation / READ_UPDATE recovery sends an immediate 
+				// UNSATURATED notice;
+				// scale-down requests are triggered by ElasticityMonitor and 
+				// executed by the metadata server.
+				if ((notified_memory_saturation || is_server_read_update) && quantity_occupied <= memory_threshold_low_bytes)
 				{
 					was_saturated = (notified_memory_saturation != 0 || is_server_read_update != 0);
 					notified_memory_saturation = 0;
 					notified_memory_commission = 0;
-					notified_memory_high_watermark = 0;
 					is_server_read_update = 0;
 					send_unsat = true;
-					occupied_snapshot = quantity_occupied;
-					max_size_snapshot = max_storage_size;
+					occupied_val = quantity_occupied;
+					max_size_val = max_storage_size;
 				}
 			}
 		}
@@ -974,7 +1013,7 @@ extern "C"
 		if (send_unsat)
 		{
 			const int current_server_id = SERVER_ID.load(std::memory_order_acquire);
-			const double usage_pct = static_cast<double>(occupied_snapshot) * 100.0 / static_cast<double>(max_size_snapshot);
+			const double usage_pct = static_cast<double>(occupied_val) * 100.0 / static_cast<double>(max_size_val);
 			if (was_saturated)
 			{
 				if (reset_local_server_read_update_state(current_server_id) != 0)
@@ -988,13 +1027,9 @@ extern "C"
 				slog_info("[%s] Memory unsaturated below low threshold: %.2f%% (threshold=%d%%). Transitioning back to ACTIVE_RW.", args.data_hostname, usage_pct, memory_threshold_low);
 				fprintf(stderr, "[%s] Memory unsaturated below low threshold: %.2f%% (threshold=%d%%). Transitioning back to ACTIVE_RW.\n", args.data_hostname, usage_pct, memory_threshold_low);
 			}
-			else
-			{
-				slog_info("[%s] Memory drained below low threshold: %.2f%% (threshold=%d%%). Notifying metadata server for scale-down evaluation.", args.data_hostname, usage_pct, memory_threshold_low);
-				fprintf(stderr, "[%s] Memory drained below low threshold: %.2f%% (threshold=%d%%). Notifying metadata server for scale-down evaluation.\n", args.data_hostname, usage_pct, memory_threshold_low);
-			}
+			// Notifies unsaturation but does not ask for decommissioning.
 			char notify_msg[REQUEST_SIZE] = {0};
-			snprintf(notify_msg, sizeof(notify_msg), "%s %d %.2f", MSG_MEMORY_UNSATURATED, current_server_id, usage_pct);
+			snprintf(notify_msg, sizeof(notify_msg), "%s %d %.2f 0", MSG_MEMORY_UNSATURATED, current_server_id, usage_pct);
 			send_meta_req_sync(notify_msg, 0);
 		}
 		return ret;

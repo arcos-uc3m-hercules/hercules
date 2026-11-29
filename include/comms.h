@@ -138,7 +138,7 @@ typedef enum
 // Malleability default values.
 const static int32_t DEFAULT_ANALYSIS_WINDOW_SIZE = 20;
 const static int32_t DEFAULT_TOLERANCE_COMMISIONING = 100;
-const static int32_t DEFAULT_TOLERANCE_DECOMMISIONING = 300;
+const static int32_t DEFAULT_TOLERANCE_DECOMMISIONING = 5;
 const static int32_t DEFAULT_MALLEABILITY_INTERVAL_MS = 1000;
 
 // To synchronize network operations.
