@@ -59,6 +59,11 @@ static std::chrono::steady_clock::time_point last_prealloc_fail_tp{};
 static bool has_prealloc_fail_tp = false;
 static bool warned_missing_prealloc_slurm_params = false;
 
+// Cooldown anchor preventing back-to-back memory scale-downs from staggered server monitors.
+static pthread_mutex_t mutex_memory_decommission_cooldown = PTHREAD_MUTEX_INITIALIZER;
+static bool has_last_memory_decommission = false;
+static std::chrono::steady_clock::time_point last_memory_decommission_tp{};
+
 // Synchronization for the periodic elasticity monitor thread.
 pthread_mutex_t mutex_elasticity_monitor = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t cond_elasticity_monitor = PTHREAD_COND_INITIALIZER;
@@ -2573,6 +2578,74 @@ int select_least_loaded_server(const int64_t *usages, const int32_t *states, int
 }
 
 /**
+ * @brief Computes the metadata decommissioning cooldown window in integer milliseconds (80% of tolerance * interval).
+ */
+int64_t get_memory_decommission_cooldown_ms(const struct arguments *cfg)
+{
+	int32_t tolerance = DEFAULT_TOLERANCE_DECOMMISIONING;
+	int32_t interval_ms = DEFAULT_MALLEABILITY_INTERVAL_MS;
+	if (cfg != NULL)
+	{
+		if (cfg->malleability_tolerance_decommissioning > 0)
+		{
+			tolerance = cfg->malleability_tolerance_decommissioning;
+		}
+		if (cfg->malleability_interval_ms > 0)
+		{
+			interval_ms = cfg->malleability_interval_ms;
+		}
+	}
+	// Apply a 20% safety reduction (4/5) so delays never cause missed follow-up drain waves.
+	return (static_cast<int64_t>(tolerance) * static_cast<int64_t>(interval_ms) * 4) / 5;
+}
+
+/**
+ * @brief Returns true if the previous completed memory decommissioning occurred less than cooldown_ms ago.
+ */
+bool is_memory_decommission_in_cooldown(const struct arguments *cfg, int64_t *out_remaining_ms)
+{
+	int64_t cooldown_ms = get_memory_decommission_cooldown_ms(cfg);
+	if (cooldown_ms <= 0)
+	{
+		return false;
+	}
+
+	pthread_mutex_lock(&mutex_memory_decommission_cooldown);
+	if (!has_last_memory_decommission)
+	{
+		pthread_mutex_unlock(&mutex_memory_decommission_cooldown);
+		return false;
+	}
+	auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_memory_decommission_tp).count();
+	pthread_mutex_unlock(&mutex_memory_decommission_cooldown);
+
+	if (elapsed_ms < 0)
+	{
+		elapsed_ms = 0;
+	}
+	if (elapsed_ms < cooldown_ms)
+	{
+		if (out_remaining_ms != NULL)
+		{
+			*out_remaining_ms = cooldown_ms - elapsed_ms;
+		}
+		return true;
+	}
+	return false;
+}
+
+/**
+ * @brief Anchors the decommissioning cooldown window to decom_tp (start of the completed removal).
+ */
+void record_memory_decommission_timestamp(std::chrono::steady_clock::time_point decom_tp)
+{
+	pthread_mutex_lock(&mutex_memory_decommission_cooldown);
+	last_memory_decommission_tp = decom_tp;
+	has_last_memory_decommission = true;
+	pthread_mutex_unlock(&mutex_memory_decommission_cooldown);
+}
+
+/**
  * @brief Evaluates cluster state and storage occupancy under mutext_malleability and
  *        decommissions the least-loaded server admission checks pass.
  *
@@ -2592,6 +2665,15 @@ static void evaluate_memory_decommission_locked(MalleabilityArgs *malleability_a
 	if (malleability_status.load(std::memory_order_acquire) != MALLEABILITY_OFF)
 	{
 		slog_malleability("Memory scale-down evaluation skipped: malleability_status is not MALLEABILITY_OFF.");
+		return;
+	}
+
+	// Prevents removing two or more servers that notifies about un-saturated event at same time.
+	int64_t remaining_cooldown_ms = 0;
+	if (is_memory_decommission_in_cooldown(cfg, &remaining_cooldown_ms))
+	{
+		slog_info("[Metadata Server] Memory scale-down refused: decommissioning cooldown active (%" PRId64 " ms remaining of %" PRId64 " ms).", remaining_cooldown_ms, get_memory_decommission_cooldown_ms(cfg));
+		fprintf(stderr, "[Metadata Server] Memory scale-down refused: decommissioning cooldown active (%" PRId64 " ms remaining of %" PRId64 " ms).\n", remaining_cooldown_ms, get_memory_decommission_cooldown_ms(cfg));
 		return;
 	}
 
@@ -2660,12 +2742,16 @@ static void evaluate_memory_decommission_locked(MalleabilityArgs *malleability_a
 	slog_malleability("Memory scale-down selected least-loaded server %d (%s) with %" PRId64 " occupied bytes among %d servers.", target_id, removed_host.empty() ? "unknown" : removed_host.c_str(), usages[target_id], old_num_servers);
 	fprintf(stderr, "[Metadata Server] Memory scale-down selected least-loaded server %d (%s) with %" PRId64 " occupied bytes among %d servers.\n", target_id, removed_host.empty() ? "unknown" : removed_host.c_str(), usages[target_id], old_num_servers);
 
+	// Capture start timestamp prior to decommissioning so cooldown aligns with the 
+	// triggering wave and skips migration delay.
+	auto decom_start_tp = std::chrono::steady_clock::now();
 	// Capture elapsed time prior to decommissioning so application profile recording reflects when the decision triggered.
 	double trigger_sec = get_application_profile_elapsed_sec();
 	// Execute decommissioning.
 	int decom_ret = decomissioning_stage(malleability_args, target_id);
 	if (decom_ret == 1)
 	{
+		record_memory_decommission_timestamp(decom_start_tp);
 		// Purge stale bandwidth history for the removed host so future intervals stay clean.
 		if (!removed_host.empty())
 		{

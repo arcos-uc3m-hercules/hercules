@@ -299,6 +299,25 @@ int decomissioning_stage(MalleabilityArgs *arguments, int id_server_to_remove);
 int handle_memory_pre_saturation(p_argv *arguments, int saturated_server_id);
 int handle_memory_saturation(p_argv *arguments, int saturated_server_id);
 int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id, bool evaluate_decommission);
+
+/**
+ * @brief Computes the metadata server decommissioning cooldown window in milliseconds (80% of tolerance × interval).
+ */
+int64_t get_memory_decommission_cooldown_ms(const struct arguments *cfg);
+
+/**
+ * @brief Checks whether a previous memory-driven decommissioning is still within the cooldown window.
+ *
+ * @param cfg Configuration containing tolerance and monitor interval.
+ * @param out_remaining_ms Optional output receiving remaining cooldown milliseconds when active.
+ * @return true if still within cooldown and a second decommissioning should be refused.
+ */
+bool is_memory_decommission_in_cooldown(const struct arguments *cfg, int64_t *out_remaining_ms);
+
+/**
+ * @brief Records the start timestamp of a completed memory-driven server decommissioning.
+ */
+void record_memory_decommission_timestamp(std::chrono::steady_clock::time_point decom_tp);
 bool is_block_in_flight(const std::string &key, int32_t current_server_id);
 int32_t collect_active_rw_servers(imss_info *info, int32_t *active_server_ids);
 void finalize_decommission_on_surviving_server(p_argv *arguments);

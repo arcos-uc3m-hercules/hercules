@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -1889,6 +1890,13 @@ int handle_memory_unsaturated(p_argv *arguments, int unsaturated_server_id, bool
 		{
 			if (active_count == total_storages)
 			{ // if all servers are in RW state, we can remove an unsaturated server.
+				int64_t remaining_cooldown_ms = 0;
+				if (is_memory_decommission_in_cooldown(cfg, &remaining_cooldown_ms))
+				{
+					slog_info("[Metadata Server] Memory scale-down refused for server %d: decommissioning cooldown active (%" PRId64 " ms remaining of %" PRId64 " ms).", unsaturated_server_id, remaining_cooldown_ms, get_memory_decommission_cooldown_ms(cfg));
+					fprintf(stderr, "[Metadata Server] Memory scale-down refused for server %d: decommissioning cooldown active (%" PRId64 " ms remaining of %" PRId64 " ms).\n", unsaturated_server_id, remaining_cooldown_ms, get_memory_decommission_cooldown_ms(cfg));
+					return 0;
+				}
 				bool expected = false;
 				if (active_commissioning_pid.load() == 0 && comissioning_on.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
 				{
