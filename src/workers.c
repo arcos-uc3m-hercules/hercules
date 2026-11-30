@@ -657,6 +657,7 @@ void Attend_pending_requests()
 static void finish_malleability_and_drain(bool signal_malleability_cond)
 {
 	pthread_mutex_lock(&mutex_malleability);
+	decommission_write_hold.store(false, std::memory_order_release);
 	malleability_status.store(MALLEABILITY_OFF, std::memory_order_release);
 	if (signal_malleability_cond)
 	{
@@ -5079,6 +5080,11 @@ int handle_admin_commands(p_argv *arguments, const char *req, const char *mode, 
 			decommissioning_active.store(true, std::memory_order_release);
 		}
 
+		// Hold mismatched client writes until ENDDECOMMISSION compacts the surviving topology view.
+		pthread_mutex_lock(&mutex_malleability);
+		decommission_write_hold.store(true, std::memory_order_release);
+		pthread_mutex_unlock(&mutex_malleability);
+
 		async_migration_tracker_reset(&global_async_migration_tracker);
 		slog_malleability("[MSG_NOTIFY_DECOMMISSION] Target server %d decommissioned, linked to view %d (no local blocks moved)", target_id, new_view_id);
 		SendConfirmationMessage(arguments, MSG_OK_OP);
@@ -6059,6 +6065,31 @@ int handle_write_operation(
 			}
 			if (!(server_n_used_in_frontend == number_storage_servers.load() || server_n_used_in_frontend == MALLEABILITY_SET_BYPASS))
 			{
+				bool async_data_drained = false;
+				if (decommission_write_hold.load(std::memory_order_acquire))
+				{
+					// Drains async data before queuing the request.
+					if (!expect_pre_data_ack && transfer_mode == CommunicationMode::MODE_NETWORK)
+					{
+						drain_async_write_data(arguments, data_recv_tag);
+						async_data_drained = true;
+					}
+					pthread_mutex_lock(&mutex_malleability);
+					if (decommission_write_hold.load(std::memory_order_acquire))
+					{
+						PendingRequestInfo pending_info;
+						pending_info.ucp_worker = arguments->ucp_worker;
+						pending_info.server_ep = arguments->server_ep;
+						pending_info.worker_uid = arguments->worker_uid;
+						strncpy(pending_info.curr_req, arguments->curr_req, PATH_MAX);
+						pending_requests.push_back(pending_info);
+						pthread_mutex_unlock(&mutex_malleability);
+						slog_malleability("[%s] Mismatched write %s held during active decommissioning (server=%d, frontend=%u, backend=%u).", arguments->args->data_hostname, key.c_str(), arguments->args->id, server_n_used_in_frontend, number_storage_servers.load());
+						return 1;
+					}
+					pthread_mutex_unlock(&mutex_malleability);
+				}
+
 				slog_warn("[%s] HERCULES_WARN_MISMATCH_NUMBER_OF_SERVERS: frontend is not using the updated number of servers, number_storage_servers=%" PRIu32 ", server_n_used_in_frontend=%" PRIu32, arguments->args->data_hostname, number_storage_servers.load(), server_n_used_in_frontend);
 				fprintf(stderr, "[%s] HERCULES_WARN_MISMATCH_NUMBER_OF_SERVERS: frontend is not using the updated number of servers, number_storage_servers=%" PRIu32 ", server_n_used_in_frontend=%" PRIu32 "\n", arguments->args->data_hostname, number_storage_servers.load(), server_n_used_in_frontend);
 				// TODO: client does not know at this moment that the block does not corresponding to this server.
@@ -6067,7 +6098,7 @@ int handle_write_operation(
 
 				p_argv temp_p_argv_for_calls;
 				fill_temp_p_argv(arguments, &temp_p_argv_for_calls);
-				if (!expect_pre_data_ack && transfer_mode == CommunicationMode::MODE_NETWORK)
+				if (!async_data_drained && !expect_pre_data_ack && transfer_mode == CommunicationMode::MODE_NETWORK)
 				{
 					// Consume incoming async data before sending the single rejection reply so UCX stays aligned.
 					drain_async_write_data(arguments, data_recv_tag);

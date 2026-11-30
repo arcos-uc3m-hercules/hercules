@@ -162,6 +162,7 @@ typedef struct
 extern std::vector<PendingMigratingRead> pending_migrating_reads;
 extern std::mutex mutex_pending_migrating_reads;
 extern std::atomic<bool> decommissioning_active;
+extern std::atomic<bool> decommission_write_hold;
 extern std::atomic<int32_t> decom_target_id;
 extern std::atomic<int32_t> decom_prev_view_id;
 extern std::atomic<int32_t> decom_new_view_id;

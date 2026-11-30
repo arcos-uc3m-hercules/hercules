@@ -32,6 +32,7 @@ extern pthread_mutex_t mutex_preloaded_metadata_servers;
 std::vector<PendingMigratingRead> pending_migrating_reads;
 std::mutex mutex_pending_migrating_reads;
 std::atomic<bool> decommissioning_active{false};
+std::atomic<bool> decommission_write_hold{false};
 std::atomic<int32_t> decom_target_id{-1};
 std::atomic<int32_t> decom_prev_view_id{-1};
 std::atomic<int32_t> decom_new_view_id{-1};
