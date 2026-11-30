@@ -2709,23 +2709,29 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 
 	if (node_to_use != NULL)
 	{
+		char log_file[PATH_MAX] = {0};
+		snprintf(log_file, sizeof(log_file), "%s/tmp/hercules_server_%d_log.txt", arguments->args->hercules_path, new_server_id);
 		char command_to_exec[PATH_MAX * 2] = {0};
-		char *workdir = getenv("PWD");
+		const char *workdir = getenv("PWD");
+		workdir = (workdir != NULL && workdir[0] != '\0') ? workdir : ".";
 
-		sprintf(command_to_exec,
-			"cd %s && "
-			"HERCULES_THREAD_POOL=1 HERCULES_CONF=%s %s/build/hercules_server d %d %d "
-			"> %s/tmp/hercules_server_%d_log.txt 2>&1",
-			workdir,
-			arguments->args->configuration_file_path,
-			arguments->args->hercules_path,
-			new_server_id,
-			new_num_active,
-			arguments->args->hercules_path,
-			new_server_id);
+		// Keep per-server log in log_file while teeing stderr to the metadata server log
+		// so Storage monitor samples stay visible.
+		snprintf(command_to_exec, sizeof(command_to_exec),
+			 "bash -c ': > \"%s\" && cd \"%s\" && "
+			 "HERCULES_THREAD_POOL=1 HERCULES_CONF=\"%s\" \"%s/build/hercules_server\" d %d %d "
+			 ">> \"%s\" 2> >(tee -a \"%s\" >&2)'",
+			 log_file,
+			 workdir,
+			 arguments->args->configuration_file_path,
+			 arguments->args->hercules_path,
+			 new_server_id,
+			 new_num_active,
+			 log_file,
+			 log_file);
 
 		char msg[PATH_MAX * 2] = {'\0'};
-		sprintf(msg, "Running command: %s, id server=%d, in node_to_use=%s\n", command_to_exec, new_server_id, node_to_use);
+		snprintf(msg, sizeof(msg), "Running command: %s, id server=%d, in node_to_use=%s\n", command_to_exec, new_server_id, node_to_use);
 		fprintf(stderr, "%s", msg);
 		slog_debug("%s", msg);
 
