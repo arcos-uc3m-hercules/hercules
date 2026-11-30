@@ -94,6 +94,7 @@ struct arguments
 	int32_t malleability_mem_threshold_low;		/* low memory threshold percentage for draining (default: 30) */
 	int32_t malleability_read_update_mode;		/* 0: disabled, 1: read-update mode */
 	ApplicationProfileMode application_profile_mode;
+	int32_t application_profile_deploy_lead_sec;
 	int32_t num_clients;
 	int32_t upper_bound_servers;
 	int32_t lower_bound_servers;

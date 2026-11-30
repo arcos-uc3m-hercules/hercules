@@ -140,6 +140,7 @@ const static int32_t DEFAULT_ANALYSIS_WINDOW_SIZE = 20;
 const static int32_t DEFAULT_TOLERANCE_COMMISIONING = 100;
 const static int32_t DEFAULT_TOLERANCE_DECOMMISIONING = 5;
 const static int32_t DEFAULT_MALLEABILITY_INTERVAL_MS = 1000;
+const static int32_t DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC = 2;
 
 // To synchronize network operations.
 extern pthread_mutex_t lock_network;

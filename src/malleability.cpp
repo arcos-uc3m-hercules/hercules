@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cmath>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <errno.h>
 #include <pthread.h>
 #include <set>
@@ -18,8 +20,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 extern struct arguments args;
+extern imss_info imss_copy;
+extern int number_of_hosts;
+extern std::set<std::string> preloaded_metadata_servers;
+extern pthread_mutex_t mutex_preloaded_metadata_servers;
 
 // Queue of client reads held during decommissioning migration.
 std::vector<PendingMigratingRead> pending_migrating_reads;
@@ -41,6 +48,16 @@ std::atomic<bool> application_profile_active{false};
 std::atomic<bool> application_profile_record_active{false};
 std::atomic<bool> application_profile_t0_initialized{false};
 std::chrono::steady_clock::time_point application_profile_t0;
+
+// State for Slurm node pre-allocation driven by application profiles.
+static pthread_mutex_t mutex_prealloc = PTHREAD_MUTEX_INITIALIZER;
+static std::deque<PreallocatedNodeSlot> prealloc_ready_standby;
+static PreallocatedNodeSlot prealloc_in_flight;
+static bool prealloc_in_flight_active = false;
+static uint64_t prealloc_token_counter = 0;
+static std::chrono::steady_clock::time_point last_prealloc_fail_tp{};
+static bool has_prealloc_fail_tp = false;
+static bool warned_missing_prealloc_slurm_params = false;
 
 // Synchronization for the periodic elasticity monitor thread.
 pthread_mutex_t mutex_elasticity_monitor = PTHREAD_MUTEX_INITIALIZER;
@@ -983,7 +1000,13 @@ double get_application_profile_elapsed_sec()
 	return std::chrono::duration<double>(std::chrono::steady_clock::now() - application_profile_t0).count();
 }
 
-bool has_due_application_profile_event()
+/**
+ * @brief Checks whether the next unexecuted application profile event is due.
+ *
+ * Only scale-up events advance by scaleup_lead_sec so early server startup finishes
+ * near trigger_sec; scale-down and hold events wait strictly until trigger_sec.
+ */
+bool has_due_application_profile_event(int32_t current_servers, int32_t scaleup_lead_sec)
 {
 	if (!application_profile_active.load(std::memory_order_acquire) || !application_profile_t0_initialized.load(std::memory_order_acquire))
 	{
@@ -991,19 +1014,662 @@ bool has_due_application_profile_event()
 	}
 
 	double elapsed_sec = get_application_profile_elapsed_sec();
+	double lead_sec = (scaleup_lead_sec > 0) ? (double)scaleup_lead_sec : 0.0;
 	bool has_due = false;
 
 	pthread_mutex_lock(&mutex_application_profile);
 	for (const auto &ev : application_profile_events)
 	{
-		if (!ev.executed && elapsed_sec >= ev.trigger_sec)
+		if (ev.executed)
+		{
+			continue;
+		}
+		// Advance only scale-up steps; keep scale-downs on their exact scheduled timestamp.
+		bool is_scaleup = (current_servers > 0 && ev.target_servers > current_servers);
+		double effective_trigger = is_scaleup ? std::max(0.0, ev.trigger_sec - lead_sec) : ev.trigger_sec;
+		if (elapsed_sec >= effective_trigger)
 		{
 			has_due = true;
-			break;
 		}
+		// Events are sorted chronologically; do not advance a later event past an earlier pending one.
+		break;
 	}
 	pthread_mutex_unlock(&mutex_application_profile);
 	return has_due;
+}
+
+/**
+ * @brief Legacy wrapper checking profile due events with zero lead time.
+ */
+bool has_due_application_profile_event()
+{
+	return has_due_application_profile_event(0, 0);
+}
+
+/**
+ * @brief Sums all positive server-count deltas remaining in the application profile.
+ *
+ * Walks unexecuted events chronologically (including across intervening scale-downs)
+ * and clamps each target to [min_allowed, upper_bound_servers] so Hercules knows how
+ * many total independent salloc --no-shell nodes to pre-allocate 1 by 1 from t0.
+ */
+int32_t compute_remaining_profile_commissionings(int32_t current_servers, int32_t min_servers_allowed, int32_t upper_bound_servers)
+{
+	int32_t min_allowed = (min_servers_allowed > 1) ? min_servers_allowed : 1;
+	int32_t sim_servers = current_servers;
+	int32_t total_commissionings = 0;
+
+	pthread_mutex_lock(&mutex_application_profile);
+	for (const auto &ev : application_profile_events)
+	{
+		if (ev.executed)
+		{
+			continue;
+		}
+		int32_t clamped = ev.target_servers;
+		if (clamped < min_allowed)
+		{
+			clamped = min_allowed;
+		}
+		if (upper_bound_servers > 0 && clamped > upper_bound_servers)
+		{
+			clamped = upper_bound_servers;
+		}
+		// Accumulate every positive transition relative to the simulated server count.
+		if (clamped > sim_servers)
+		{
+			total_commissionings += (clamped - sim_servers);
+		}
+		sim_servers = clamped;
+	}
+	pthread_mutex_unlock(&mutex_application_profile);
+
+	return total_commissionings;
+}
+
+/**
+ * @brief Trims whitespace and optional domain suffix to match Slurm short NodeName format.
+ */
+static std::string trim_short_hostname(const char *raw)
+{
+	if (!raw)
+	{
+		return std::string();
+	}
+	std::string h(raw);
+	while (!h.empty() && (h.back() == '\n' || h.back() == '\r' || h.back() == ' ' || h.back() == '\t'))
+	{
+		h.pop_back();
+	}
+	size_t start = 0;
+	while (start < h.size() && (h[start] == ' ' || h[start] == '\t'))
+	{
+		start++;
+	}
+	if (start > 0)
+	{
+		h.erase(0, start);
+	}
+	size_t dot = h.find('.');
+	if (dot != std::string::npos)
+	{
+		h = h.substr(0, dot);
+	}
+	return h;
+}
+
+/**
+ * @brief Unlinks temporary coordination files (.ready, .ready.tmp, .jobid, .salloc.log) for a slot.
+ */
+void cleanup_prealloc_slot_files(const PreallocatedNodeSlot &slot)
+{
+	if (!slot.ready_file.empty())
+	{
+		unlink(slot.ready_file.c_str());
+		std::string tmp_ready = slot.ready_file + ".tmp";
+		unlink(tmp_ready.c_str());
+	}
+	if (!slot.jobid_file.empty())
+	{
+		unlink(slot.jobid_file.c_str());
+	}
+	if (!slot.salloc_log.empty())
+	{
+		unlink(slot.salloc_log.c_str());
+	}
+}
+
+/**
+ * @brief Parses a published .ready file formatted as "<job_id> <hostname> <alloc_sec>".
+ *
+ * Validates that job_id is numeric and normalizes hostname to a short Slurm NodeName;
+ * accepts "NA" or invalid alloc_sec as -1.0 so missing timing never blocks node handoff.
+ */
+bool parse_prealloc_ready_file(const char *ready_file, PreallocatedNodeSlot *out_slot)
+{
+	if (ready_file == NULL || ready_file[0] == '\0' || out_slot == NULL)
+	{
+		return false;
+	}
+
+	FILE *rf = fopen(ready_file, "r");
+	if (rf == NULL)
+	{
+		return false;
+	}
+
+	char job_buf[64] = {0};
+	char host_buf[256] = {0};
+	char sec_buf[64] = {0};
+	int matched = fscanf(rf, "%63s %255s %63s", job_buf, host_buf, sec_buf);
+	fclose(rf);
+
+	if (matched < 2 || job_buf[0] == '\0' || host_buf[0] == '\0')
+	{
+		return false;
+	}
+
+	// Reject malformed lines before storing job_id for scancel or srun --jobid.
+	for (size_t i = 0; job_buf[i] != '\0'; ++i)
+	{
+		if (!isdigit((unsigned char)job_buf[i]))
+		{
+			return false;
+		}
+	}
+
+	out_slot->slurm_job_id = job_buf;
+	out_slot->hostname = trim_short_hostname(host_buf);
+	if (out_slot->hostname.empty())
+	{
+		return false;
+	}
+
+	double alloc_sec = -1.0;
+	if (matched >= 3 && strcmp(sec_buf, "NA") != 0 && is_valid_double(sec_buf, &alloc_sec) && std::isfinite(alloc_sec) && alloc_sec >= 0.0)
+	{
+		out_slot->slurm_alloc_sec = alloc_sec;
+	}
+	else
+	{
+		out_slot->slurm_alloc_sec = -1.0;
+	}
+	return true;
+}
+
+/**
+ * @brief Counts idle hosts in the static hostfile not currently used as active storage servers.
+ *
+ * Locks mutex_hercules_struct so static/SSH capacity is deducted before issuing Slurm pre-allocations.
+ */
+static int32_t count_free_static_hostfile_nodes(const char *imss_uri)
+{
+	resolve_global_imss_info(imss_uri);
+
+	std::lock_guard<std::mutex> lock(mutex_hercules_struct);
+	if (imss_copy.num_storages == -1 || number_of_hosts <= 0 || imss_copy.ips == NULL || curr_global_imss_info == NULL)
+	{
+		return 0;
+	}
+
+	std::set<std::string> active_hosts;
+	for (int32_t i = 0; i < curr_global_imss_info->num_storages; ++i)
+	{
+		if (curr_global_imss_info->ips && curr_global_imss_info->ips[i])
+		{
+			std::string h = trim_short_hostname(curr_global_imss_info->ips[i]);
+			if (!h.empty())
+			{
+				active_hosts.insert(h);
+			}
+		}
+	}
+
+	std::set<std::string> free_hosts;
+	for (int j = 0; j < number_of_hosts; ++j)
+	{
+		std::string candidate = trim_short_hostname(imss_copy.ips[j]);
+		if (!candidate.empty() && active_hosts.find(candidate) == active_hosts.end())
+		{
+			free_hosts.insert(candidate);
+		}
+	}
+	return (int32_t)free_hosts.size();
+}
+
+/**
+ * @brief Reaps the in-flight --prealloc child non-blockingly under mutex_prealloc.
+ *
+ * Promotes valid .ready allocations directly into prealloc_ready_standby and records
+ * failure timestamps on errors to enforce retry backoff. Returns true while still running.
+ */
+static bool poll_in_flight_prealloc_locked()
+{
+	if (!prealloc_in_flight_active || prealloc_in_flight.pid <= 0)
+	{
+		return false;
+	}
+
+	int status = 0;
+	pid_t r = waitpid(prealloc_in_flight.pid, &status, WNOHANG);
+	if (r == 0)
+	{
+		// Allocation request is still queued or resolving in Slurm.
+		return true;
+	}
+
+	if (r == prealloc_in_flight.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+	    parse_prealloc_ready_file(prealloc_in_flight.ready_file.c_str(), &prealloc_in_flight))
+	{
+		// Keep the .jobid file intact for hercules stop / --launch-prealloc, and promote the slot.
+		unlink(prealloc_in_flight.ready_file.c_str());
+		prealloc_in_flight.pid = -1;
+		prealloc_in_flight.ready = true;
+		prealloc_ready_standby.push_back(prealloc_in_flight);
+		prealloc_in_flight_active = false;
+		has_prealloc_fail_tp = false;
+		slog_malleability("[ApplicationProfile] Slurm node pre-allocated (token=%" PRIu64 ", job=%s, host=%s, alloc=%.4fs, standby=%zu).", prealloc_in_flight.token, prealloc_in_flight.slurm_job_id.c_str(), prealloc_in_flight.hostname.c_str(), prealloc_in_flight.slurm_alloc_sec, prealloc_ready_standby.size());
+		fprintf(stderr, "[ApplicationProfile] Slurm node pre-allocated (token=%" PRIu64 ", job=%s, host=%s, standby=%zu).\n", prealloc_in_flight.token, prealloc_in_flight.slurm_job_id.c_str(), prealloc_in_flight.hostname.c_str(), prealloc_ready_standby.size());
+		prealloc_in_flight = PreallocatedNodeSlot();
+	}
+	else
+	{
+		// Trigger failure backoff so broken Slurm parameters do not tight-loop fork().
+		cleanup_prealloc_slot_files(prealloc_in_flight);
+		prealloc_in_flight_active = false;
+		last_prealloc_fail_tp = std::chrono::steady_clock::now();
+		has_prealloc_fail_tp = true;
+		slog_warn("[ApplicationProfile] In-flight Slurm pre-allocation token=%" PRIu64 " exited without a ready node (waitpid=%d).", prealloc_in_flight.token, (int)r);
+		fprintf(stderr, "WARNING: [ApplicationProfile] Slurm pre-allocation token=%" PRIu64 " did not produce a ready node; retrying after backoff.\n", prealloc_in_flight.token);
+		prealloc_in_flight = PreallocatedNodeSlot();
+	}
+	return false;
+}
+
+/**
+ * @brief Validates a numeric Slurm job ID and revokes it directly via execlp("scancel") without a shell.
+ */
+int cancel_slurm_job_id(const char *slurm_job_id)
+{
+	if (slurm_job_id == NULL || slurm_job_id[0] == '\0')
+	{
+		return -1;
+	}
+	for (size_t i = 0; slurm_job_id[i] != '\0'; ++i)
+	{
+		if (!isdigit((unsigned char)slurm_job_id[i]))
+		{
+			return -1;
+		}
+	}
+
+	pid_t pid = fork();
+	if (pid == -1)
+	{
+		slog_error("HERCULES_ERR_FORK_SCANCEL: failed to fork scancel for job %s", slurm_job_id);
+		fprintf(stderr, "HERCULES_ERR_FORK_SCANCEL: failed to fork scancel for job %s\n", slurm_job_id);
+		return -1;
+	}
+	if (pid == 0)
+	{
+		execlp("scancel", "scancel", slurm_job_id, (char *)NULL);
+		_exit(127);
+	}
+
+	int status = 0;
+	while (waitpid(pid, &status, 0) == -1)
+	{
+		if (errno != EINTR)
+		{
+			return -1;
+		}
+	}
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+/**
+ * @brief Collects unique short hostnames across data servers, metadata servers, detached clients, and standby nodes.
+ */
+std::string build_slurm_exclude_nodes_list(const struct arguments *cfg_args, const imss_info *info, 
+	const std::vector<std::string> *extra_hosts)
+{
+	std::set<std::string> exclude_set;
+
+	// Exclude currently active data servers.
+	if (info != NULL && info->ips != NULL)
+	{
+		for (int32_t i = 0; i < info->num_storages; ++i)
+		{
+			if (info->ips[i] && info->ips[i][0] != '\0')
+			{
+				std::string h = trim_short_hostname(info->ips[i]);
+				if (!h.empty())
+				{
+					exclude_set.insert(h);
+				}
+			}
+		}
+	}
+
+	if (cfg_args != NULL)
+	{
+		// Exclude local and configured metadata servers.
+		if (cfg_args->data_hostname[0] != '\0')
+		{
+			std::string meta_host = trim_short_hostname(cfg_args->data_hostname);
+			if (!meta_host.empty())
+			{
+				exclude_set.insert(meta_host);
+			}
+		}
+
+		if (cfg_args->meta_hostfile[0] != '\0')
+		{
+			preload_metadata_servers(cfg_args->meta_hostfile);
+		}
+		pthread_mutex_lock(&mutex_preloaded_metadata_servers);
+		exclude_set.insert(preloaded_metadata_servers.begin(), preloaded_metadata_servers.end());
+		pthread_mutex_unlock(&mutex_preloaded_metadata_servers);
+
+		// Exclude client nodes only in detached mode; attached mode shares nodes with servers.
+		if (cfg_args->attached == HERCULES_DETACHED && cfg_args->client_hostfile[0] != '\0')
+		{
+			// TODO: consider moving this to memory. For now we keep this here
+			// because some applications with malleabiliy could change the nodes where
+			// they are running.
+			FILE *cf = fopen(cfg_args->client_hostfile, "r");
+			if (cf != NULL)
+			{
+				char chost[256];
+				while (fgets(chost, sizeof(chost), cf) != NULL)
+				{
+					std::string h = trim_short_hostname(chost);
+					if (!h.empty() && h[0] != '#')
+					{
+						exclude_set.insert(h);
+					}
+				}
+				fclose(cf);
+			}
+		}
+	}
+
+	// Exclude any additional nodes (e.g., already pre-allocated standby Slurm hosts).
+	if (extra_hosts != NULL)
+	{
+		for (const auto &eh : *extra_hosts)
+		{
+			std::string h = trim_short_hostname(eh.c_str());
+			if (!h.empty())
+			{
+				exclude_set.insert(h);
+			}
+		}
+	}
+
+	std::string exclude_nodes_str;
+	for (const auto &node : exclude_set)
+	{
+		if (!exclude_nodes_str.empty())
+		{
+			exclude_nodes_str += ",";
+		}
+		exclude_nodes_str += node;
+	}
+	return exclude_nodes_str;
+}
+
+/**
+ * @brief Advances the Slurm pre-allocation state machine on each monitor tick.
+ *
+ * Reaps any finished in-flight salloc --no-shell helper, deducts free static hosts and already-ready
+ * standby slots from total remaining profile commissionings, and launches the next isolated --prealloc
+ * child process excluding active and already-reserved hosts.
+ */
+void advance_profile_preallocation(p_argv *arguments)
+{
+	if (arguments == NULL || arguments->args == NULL || global_finish_threads == 1 ||
+	    !application_profile_active.load(std::memory_order_acquire) ||
+	    !application_profile_t0_initialized.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
+	const char *slurm_job_id = getenv("SLURM_JOB_ID");
+	const char *hercules_slurm_dynamic = getenv("HERCULES_SLURM_DYNAMIC");
+	if (slurm_job_id == NULL && hercules_slurm_dynamic == NULL)
+	{
+		return;
+	}
+
+	// Only one pre-allocation request is kept in flight at a time so consecutive grants can exclude prior hosts.
+	pthread_mutex_lock(&mutex_prealloc);
+	bool still_running = poll_in_flight_prealloc_locked();
+	pthread_mutex_unlock(&mutex_prealloc);
+	if (still_running)
+	{
+		return;
+	}
+
+	// Wait for in-progress scaling transitions so server counts settle before requesting more standby nodes.
+	if (comissioning_on.load(std::memory_order_acquire) || decommissioning_active.load(std::memory_order_acquire))
+	{
+		return;
+	}
+
+	if (has_prealloc_fail_tp)
+	{
+		double since_fail = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_prealloc_fail_tp).count();
+		if (since_fail < 5.0)
+		{
+			return;
+		}
+	}
+
+	int32_t current_servers = (int32_t)number_storage_servers.load(std::memory_order_acquire);
+	int32_t min_servers_allowed = (arguments->args->lower_bound_servers > 1) ? arguments->args->lower_bound_servers : 1;
+	int32_t remaining = compute_remaining_profile_commissionings(current_servers, min_servers_allowed, 
+		arguments->args->upper_bound_servers);
+	int32_t free_static = count_free_static_hostfile_nodes(arguments->args->imss_uri);
+
+	std::vector<std::string> standby_hosts;
+	uint64_t next_token = 0;
+
+	pthread_mutex_lock(&mutex_prealloc);
+	if (prealloc_in_flight_active)
+	{
+		pthread_mutex_unlock(&mutex_prealloc);
+		return;
+	}
+	int32_t needed = remaining - free_static - (int32_t)prealloc_ready_standby.size();
+	if (needed <= 0)
+	{
+		pthread_mutex_unlock(&mutex_prealloc);
+		return;
+	}
+	for (const auto &slot : prealloc_ready_standby)
+	{
+		if (!slot.hostname.empty())
+		{
+			standby_hosts.push_back(slot.hostname);
+		}
+	}
+	next_token = ++prealloc_token_counter;
+	pthread_mutex_unlock(&mutex_prealloc);
+
+	const char *hercules_dir = (arguments->args->hercules_path[0] != '\0') ? arguments->args->hercules_path : getenv("HERCULES_PATH");
+	if (!hercules_dir || hercules_dir[0] == '\0')
+	{
+		hercules_dir = ".";
+	}
+
+	const char *partition = (arguments->args->slurm_partition[0] != '\0') ? arguments->args->slurm_partition : getenv("HERCULES_SLURM_PARTITION");
+	if (!partition || partition[0] == '\0')
+	{
+		partition = getenv("SLURM_JOB_PARTITION");
+	}
+	const char *account = (arguments->args->slurm_account[0] != '\0') ? arguments->args->slurm_account : getenv("HERCULES_SLURM_ACCOUNT");
+	if (!account || account[0] == '\0')
+	{
+		account = getenv("SLURM_ACCOUNT");
+	}
+
+	if (!partition || partition[0] == '\0' || !account || account[0] == '\0')
+	{
+		if (!warned_missing_prealloc_slurm_params)
+		{
+			warned_missing_prealloc_slurm_params = true;
+			slog_warn("HERCULES_WARN_PREALLOC_NO_SLURM_PARAMS: Slurm partition or account missing; skipping background node pre-allocation.");
+			fprintf(stderr, "WARNING: [ApplicationProfile] Slurm partition or account missing; skipping background node pre-allocation.\n");
+		}
+		return;
+	}
+
+	// Build exclusion list  while including already-reserved standby hosts.
+	std::string exclude_nodes_str;
+	resolve_global_imss_info(arguments->args->imss_uri);
+	{
+		std::lock_guard<std::mutex> lock(mutex_hercules_struct);
+		exclude_nodes_str = build_slurm_exclude_nodes_list(arguments->args, curr_global_imss_info, &standby_hosts);
+	}
+
+	char script_path[PATH_MAX];
+	char log_dir[PATH_MAX];
+	char str_token[32];
+	char str_meta_pid[16];
+	snprintf(script_path, sizeof(script_path), "%s/scripts/slurm_data_server.sh", hercules_dir);
+	snprintf(log_dir, sizeof(log_dir), "%s/tmp/", hercules_dir);
+	snprintf(str_token, sizeof(str_token), "%" PRIu64, next_token);
+	snprintf(str_meta_pid, sizeof(str_meta_pid), "%d", getpid());
+
+	PreallocatedNodeSlot slot;
+	slot.token = next_token;
+	slot.ready_file = std::string(log_dir) + "hercules_prealloc_" + std::string(str_token) + ".ready";
+	slot.jobid_file = std::string(log_dir) + "hercules_slurm_ds_prealloc_" + std::string(str_token) + ".jobid";
+	slot.salloc_log = std::string(log_dir) + "hercules_prealloc_" + std::string(str_token) + ".salloc.log";
+
+	pid_t pid = fork();
+	if (pid == -1)
+	{
+		slog_error("HERCULES_ERR_FORK_SLURM_PREALLOC: failed to fork pre-allocation token=%" PRIu64, next_token);
+		fprintf(stderr, "HERCULES_ERR_FORK_SLURM_PREALLOC: failed to fork pre-allocation token=%" PRIu64 "\n", next_token);
+		return;
+	}
+	if (pid == 0)
+	{
+		// Isolate child in its own process group so shutdown or abort can cancel salloc cleanly.
+		setpgid(0, 0);
+		execl(script_path, script_path, "--prealloc", str_token, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, (char *)NULL);
+		execlp("bash", "bash", script_path, "--prealloc", str_token, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, (char *)NULL);
+		_exit(127);
+	}
+
+	setpgid(pid, pid);
+	slot.pid = pid;
+
+	// Guard against shutdown racing mid-fork() before registering the in-flight slot.
+	pthread_mutex_lock(&mutex_prealloc);
+	if (global_finish_threads == 1)
+	{
+		pthread_mutex_unlock(&mutex_prealloc);
+		terminate_commissioning_pid(pid);
+		cleanup_prealloc_slot_files(slot);
+		return;
+	}
+	prealloc_in_flight = slot;
+	prealloc_in_flight_active = true;
+	pthread_mutex_unlock(&mutex_prealloc);
+
+	slog_malleability("[ApplicationProfile] Started 1-by-1 Slurm pre-allocation token=%" PRIu64 " (pid=%d, remaining=%" PRId32 ", needed=%" PRId32 ", excluded=%s).", next_token, (int)pid, remaining, needed, exclude_nodes_str.c_str());
+	fprintf(stderr, "[ApplicationProfile] Started 1-by-1 Slurm pre-allocation token=%" PRIu64 " (pid=%d, remaining=%" PRId32 ", needed=%" PRId32 ").\n", next_token, (int)pid, remaining, needed);
+}
+
+/**
+ * @brief Claims the oldest ready standby node, or transfers ownership of the queued in-flight request.
+ *
+ * Promotes any just-completed in-flight request first; falling back to PREALLOC_CLAIM_IN_FLIGHT
+ * lets comissioning_stage() reuse the already-queued Slurm allocation instead of issuing a second salloc.
+ */
+PreallocClaimStatus claim_preallocated_node_for_commissioning(PreallocatedNodeSlot *out_slot)
+{
+	if (out_slot == NULL)
+	{
+		return PREALLOC_CLAIM_NONE;
+	}
+
+	pthread_mutex_lock(&mutex_prealloc);
+	// Promote any finished in-flight salloc --no-shell before choosing between ready and in-flight slots.
+	poll_in_flight_prealloc_locked();
+
+	if (!prealloc_ready_standby.empty())
+	{
+		*out_slot = prealloc_ready_standby.front();
+		prealloc_ready_standby.pop_front();
+		pthread_mutex_unlock(&mutex_prealloc);
+		return PREALLOC_CLAIM_READY;
+	}
+
+	if (prealloc_in_flight_active && prealloc_in_flight.pid > 0)
+	{
+		// Hand over ownership of the running --prealloc child to comissioning_stage().
+		*out_slot = prealloc_in_flight;
+		prealloc_in_flight = PreallocatedNodeSlot();
+		prealloc_in_flight_active = false;
+		pthread_mutex_unlock(&mutex_prealloc);
+		return PREALLOC_CLAIM_IN_FLIGHT;
+	}
+
+	pthread_mutex_unlock(&mutex_prealloc);
+	return PREALLOC_CLAIM_NONE;
+}
+
+/**
+ * @brief Terminates any in-flight pre-allocation and cancels all unused standby Slurm jobs via scancel.
+ */
+void cleanup_all_preallocated_nodes()
+{
+	std::deque<PreallocatedNodeSlot> standby_to_cancel;
+	PreallocatedNodeSlot inflight_to_cancel;
+	bool had_inflight = false;
+
+	// Detach queues under mutex_prealloc so blocking waitpid/scancel calls never hold the lock.
+	pthread_mutex_lock(&mutex_prealloc);
+	standby_to_cancel.swap(prealloc_ready_standby);
+	if (prealloc_in_flight_active)
+	{
+		inflight_to_cancel = prealloc_in_flight;
+		prealloc_in_flight = PreallocatedNodeSlot();
+		prealloc_in_flight_active = false;
+		had_inflight = true;
+	}
+	pthread_mutex_unlock(&mutex_prealloc);
+
+	if (had_inflight)
+	{
+		if (inflight_to_cancel.pid > 0)
+		{
+			terminate_commissioning_pid(inflight_to_cancel.pid);
+			int status = 0;
+			waitpid(inflight_to_cancel.pid, &status, 0);
+		}
+		// Cancel any allocation that finished writing .ready right before termination.
+		if (parse_prealloc_ready_file(inflight_to_cancel.ready_file.c_str(), &inflight_to_cancel))
+		{
+			slog_malleability("[ApplicationProfile] Cancelling granted pre-allocated Slurm job %s on cleanup.", inflight_to_cancel.slurm_job_id.c_str());
+			cancel_slurm_job_id(inflight_to_cancel.slurm_job_id.c_str());
+		}
+		cleanup_prealloc_slot_files(inflight_to_cancel);
+	}
+
+	for (const auto &slot : standby_to_cancel)
+	{
+		if (!slot.slurm_job_id.empty())
+		{
+			slog_malleability("[ApplicationProfile] Cancelling unused standby Slurm job %s (host=%s).", slot.slurm_job_id.c_str(), slot.hostname.c_str());
+			cancel_slurm_job_id(slot.slurm_job_id.c_str());
+		}
+		cleanup_prealloc_slot_files(slot);
+	}
 }
 
 /**
@@ -1247,13 +1913,18 @@ void *ElasticityMonitor(void *th_argv)
 			{
 				evaluate_performance_snapshot(arguments, false, false);
 			}
+			if (application_profile_t0_initialized.load(std::memory_order_acquire))
+			{
+				advance_profile_preallocation(arguments);
+			}
 			// Skip profile event dispatch while another malleability task is already active.
 			if (active_commissioning_pid.load() > 0 || comissioning_on.load(std::memory_order_acquire))
 			{
 				slog_debug("Malleability skipped (profile mode): another malleability task is already active (commissioning_on=%d, active_pid=%d).", comissioning_on.load(std::memory_order_relaxed), active_commissioning_pid.load());
 				continue;
 			}
-			if (!has_due_application_profile_event())
+			int32_t current_servers = (int32_t)number_storage_servers.load(std::memory_order_acquire);
+			if (!has_due_application_profile_event(current_servers, arguments->args->application_profile_deploy_lead_sec))
 			{
 				continue;
 			}
@@ -1324,6 +1995,7 @@ void *ElasticityMonitor(void *th_argv)
 		}
 	}
 
+	cleanup_all_preallocated_nodes();
 	slog_info("Ending ElasticityMonitor thread.");
 	pthread_exit(NULL);
 }
@@ -2742,4 +3414,5 @@ void abort_active_commissioning()
 		terminate_commissioning_pid(cpid);
 	}
 	clear_active_commissioning_start();
+	cleanup_all_preallocated_nodes();
 }

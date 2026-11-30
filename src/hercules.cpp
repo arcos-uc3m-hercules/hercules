@@ -693,6 +693,7 @@ int getConfiguration(struct arguments *args)
 	snprintf(args->application_profile_dir, sizeof(args->application_profile_dir), ".");
 	snprintf(args->application_name, sizeof(args->application_name), "app");
 	args->application_profile_mode = APP_PROFILE_MODE_OFF;
+	args->application_profile_deploy_lead_sec = DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC;
 	args->num_clients = 0;
 
 	switch (args->malleability)
@@ -1581,6 +1582,28 @@ void fill_malleability_params(struct arguments *args, struct cfg_struct *cfg)
 		else
 		{
 			snprintf(args->application_profile_path, sizeof(args->application_profile_path), "%s", profile_path_str);
+		}
+	}
+
+	// Early-deploy lead time (seconds) before scheduled application profile scale-up events.
+	const char *deploy_lead_str = getenv("HERCULES_APPLICATION_PROFILE_DEPLOY_LEAD_SEC");
+	if (deploy_lead_str == NULL)
+	{
+		deploy_lead_str = cfg_get(cfg, "APPLICATION_PROFILE_DEPLOY_LEAD_SEC");
+	}
+	args->application_profile_deploy_lead_sec = DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC;
+	if (deploy_lead_str != NULL && deploy_lead_str[0] != '\0')
+	{
+		int temp_lead = 0;
+		if (is_valid_integer(deploy_lead_str, &temp_lead) && temp_lead >= 0)
+		{
+			args->application_profile_deploy_lead_sec = (int32_t)temp_lead;
+		}
+		else
+		{
+			slog_warn("HERCULES_WARN_INVALID_APP_PROFILE_DEPLOY_LEAD: Invalid APPLICATION_PROFILE_DEPLOY_LEAD_SEC '%s' (must be >= 0). Fallback to %" PRId32 ".", deploy_lead_str, DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC);
+			fprintf(stderr, "WARNING: Invalid APPLICATION_PROFILE_DEPLOY_LEAD_SEC '%s' (must be >= 0). Fallback to %" PRId32 ".\n", deploy_lead_str, DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC);
+			args->application_profile_deploy_lead_sec = DEFAULT_APPLICATION_PROFILE_DEPLOY_LEAD_SEC;
 		}
 	}
 

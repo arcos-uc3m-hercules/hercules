@@ -86,6 +86,27 @@ typedef enum CommissioningState
 	COMM_STATE_CANCELLED = 3
 } CommissioningState;
 
+typedef enum
+{
+	PREALLOC_CLAIM_NONE = 0,
+	PREALLOC_CLAIM_READY = 1,
+	PREALLOC_CLAIM_IN_FLIGHT = 2
+} PreallocClaimStatus;
+
+// Tracks a Slurm node pre-allocated via salloc --no-shell for application profile scale-up.
+typedef struct
+{
+	uint64_t token = 0;
+	pid_t pid = -1;
+	std::string slurm_job_id;
+	std::string hostname;
+	double slurm_alloc_sec = -1.0;
+	std::string ready_file;
+	std::string jobid_file;
+	std::string salloc_log;
+	bool ready = false;
+} PreallocatedNodeSlot;
+
 extern pthread_mutex_t server_ready_mutex;
 extern pthread_cond_t server_ready_cond;
 extern bool is_new_server_ready;
@@ -356,6 +377,50 @@ void terminate_commissioning_pid(pid_t cpid);
 int abort_active_commissioning_for_drain(bool schedule_decomm_recheck);
 void abort_active_commissioning();
 
+/**
+ * @brief Polls in-flight Slurm pre-allocation and starts the next salloc --no-shell request when needed.
+ */
+void advance_profile_preallocation(p_argv *arguments);
+
+/**
+ * @brief Claims an idle pre-allocated node or an in-flight pre-allocation for commissioning.
+ *
+ * @param out_slot Output slot populated when a ready or in-flight pre-allocation is claimed.
+ * @return PreallocClaimStatus claiming outcome.
+ */
+PreallocClaimStatus claim_preallocated_node_for_commissioning(PreallocatedNodeSlot *out_slot);
+
+/**
+ * @brief Parses a published .ready file containing "<job_id> <hostname> <alloc_sec>".
+ *
+ * @param ready_file Path to the .ready file.
+ * @param out_slot Output slot receiving job ID, hostname, and allocation time.
+ * @return true if parsing succeeded and produced valid job ID and hostname.
+ */
+bool parse_prealloc_ready_file(const char *ready_file, PreallocatedNodeSlot *out_slot);
+
+/**
+ * @brief Removes temporary files (.ready, .ready.tmp, .jobid, .salloc.log) for a pre-allocation slot.
+ */
+void cleanup_prealloc_slot_files(const PreallocatedNodeSlot &slot);
+
+/**
+ * @brief Builds a comma-separated list of short Slurm NodeNames to exclude from allocation.
+ */
+std::string build_slurm_exclude_nodes_list(const struct arguments *cfg_args, const imss_info *info, const std::vector<std::string> *extra_hosts);
+
+/**
+ * @brief Cancels a Slurm job allocation directly using scancel without invoking a shell.
+ *
+ * @param slurm_job_id Numeric Slurm job ID string to cancel.
+ * @return int 0 on success, -1 on error.
+ */
+int cancel_slurm_job_id(const char *slurm_job_id);
+
+/**
+ * @brief Aborts in-flight pre-allocations and releases all unused standby Slurm allocations.
+ */
+void cleanup_all_preallocated_nodes();
 
 /* Methods to measure data server connection times.*/
 void record_commissioning_start(int server_id, std::chrono::steady_clock::time_point start_tp);

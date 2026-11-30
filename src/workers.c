@@ -11,6 +11,7 @@
 #include "shared_memory.h"
 #include "slog.h"
 #include "utils.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
@@ -2407,6 +2408,7 @@ void *run_malleability(void *th_argv)
 		if (application_profile_t0_initialized.load(std::memory_order_acquire))
 		{
 			double elapsed_sec = get_application_profile_elapsed_sec();
+			double deploy_lead_sec = (double)arguments->args->application_profile_deploy_lead_sec;
 			int32_t current_servers = (int32_t)number_storage_servers.load();
 			int32_t min_servers_allowed = (arguments->args->lower_bound_servers > 1) ? arguments->args->lower_bound_servers : 1;
 			bool has_due_event = false;
@@ -2420,9 +2422,30 @@ void *run_malleability(void *th_argv)
 			ssize_t due_idx = -1;
 			for (size_t i = 0; i < application_profile_events.size(); ++i)
 			{
-				if (!application_profile_events[i].executed && elapsed_sec >= application_profile_events[i].trigger_sec)
+				if (application_profile_events[i].executed)
+				{
+					continue;
+				}
+				// Clamp against server bounds before classifying the event as scale-up or scale-down.
+				int32_t clamped_target = application_profile_events[i].target_servers;
+				if (clamped_target < min_servers_allowed)
+				{
+					clamped_target = min_servers_allowed;
+				}
+				if (arguments->args->upper_bound_servers > 0 && clamped_target > arguments->args->upper_bound_servers)
+				{
+					clamped_target = arguments->args->upper_bound_servers;
+				}
+				// Advance scale-up deployment by deploy_lead_sec; keep scale-down on exact schedule.
+				double effective_trigger = (clamped_target > current_servers) ? std::max(0.0, application_profile_events[i].trigger_sec - deploy_lead_sec) : application_profile_events[i].trigger_sec;
+				if (elapsed_sec >= effective_trigger)
 				{
 					due_idx = (ssize_t)i;
+				}
+				else
+				{
+					// Events are ordered chronologically; stop so a shifted future event never overtakes an earlier one.
+					break;
 				}
 			}
 
@@ -2834,147 +2857,301 @@ void *comissioning_stage(MalleabilityArgs *arguments)
 		char log_dir[PATH_MAX];
 		snprintf(log_dir, sizeof(log_dir), "%s/tmp/", hercules_dir);
 
-		// Collect active nodes to exclude from Slurm allocation so Slurm does not assign
-		// a node already running a Hercules data server or metadata server.
-		std::set<std::string> exclude_set;
-
-		// Collect all active data server hostnames from curr_global_imss_info
-		for (int32_t i = 0; i < imss_info_struct->num_storages; ++i)
-		{
-			if (imss_info_struct->ips && imss_info_struct->ips[i] && imss_info_struct->ips[i][0] != '\0')
-			{
-				std::string host = trim_hostname(imss_info_struct->ips[i]);
-				if (!host.empty())
-				{
-					// Normalize to short hostname matching Slurm NodeName format
-					size_t dot = host.find('.');
-					exclude_set.insert(dot != std::string::npos ? host.substr(0, dot) : host);
-				}
-			}
-		}
-
-		// Collect local metadata server hostname from data_hostname
-		if (arguments->args->data_hostname[0] != '\0')
-		{
-			std::string meta_host = trim_hostname(arguments->args->data_hostname);
-			if (!meta_host.empty())
-			{
-				size_t dot = meta_host.find('.');
-				exclude_set.insert(dot != std::string::npos ? meta_host.substr(0, dot) : meta_host);
-			}
-		}
-
-		// Collect any additional metadata servers
-		if (arguments->args->meta_hostfile[0] != '\0')
-		{
-			preload_metadata_servers(arguments->args->meta_hostfile);
-		}
-		pthread_mutex_lock(&mutex_preloaded_metadata_servers);
-		exclude_set.insert(preloaded_metadata_servers.begin(), preloaded_metadata_servers.end());
-		pthread_mutex_unlock(&mutex_preloaded_metadata_servers);
-
-		// Collect client nodes to exclude from Slurm allocation so Slurm does not assign
-		// a node running client processes (when running in detached mode: attached == 0).
-		// In attached mode (attached == 1), clients share nodes with servers, so do not exclude.
-		if (arguments->args->attached == HERCULES_DETACHED && arguments->args->client_hostfile[0] != '\0')
-		{
-			// TODO: consider moving this to memory. For now we keep this here
-			// because some applications with malleabiliy could change the nodes where
-			// they are running.
-			FILE *cf = fopen(arguments->args->client_hostfile, "r");
-			if (cf)
-			{
-				char chost[256];
-				while (fgets(chost, sizeof(chost), cf))
-				{
-					std::string h = trim_hostname(chost);
-					if (!h.empty() && h[0] != '#')
-					{
-						size_t dot = h.find('.');
-						exclude_set.insert(dot != std::string::npos ? h.substr(0, dot) : h);
-					}
-				}
-				fclose(cf);
-			}
-		}
-
-		// Format unique short hostnames into a comma-separated list for Slurm's --exclude flag
-		std::string exclude_nodes_str;
-		for (const auto &node : exclude_set)
-		{
-			if (!exclude_nodes_str.empty())
-				exclude_nodes_str += ",";
-			exclude_nodes_str += node;
-		}
-
-		slog_malleability("Slurm commissioning exclude nodes list: %s", exclude_nodes_str.c_str());
-
 		char str_meta_pid[16];
 		snprintf(str_meta_pid, sizeof(str_meta_pid), "%d", getpid());
 
-		// Fork child process to run slurm_data_server.sh with the exclude list in the background
-		pthread_mutex_lock(&server_ready_mutex);
-		is_new_server_ready = false;
-		commissioning_state = COMM_STATE_PENDING;
-		expected_commissioning_server_id = new_server_id;
-		recheck_decommission_after_cancel = false;
-		pthread_mutex_unlock(&server_ready_mutex);
+		// Try claiming a pre-allocated Slurm node (ready standby or queued salloc --no-shell) before on-demand salloc.
+		PreallocatedNodeSlot claimed_slot;
+		PreallocClaimStatus claim_status = claim_preallocated_node_for_commissioning(&claimed_slot);
 
-		record_commissioning_start(new_server_id, comm_start_time);
-		pid_t pid = fork();
-		if (pid == -1)
+		if (claim_status == PREALLOC_CLAIM_IN_FLIGHT)
 		{
+			// Publish the in-flight PID so drain cancellation or shutdown can terminate it cleanly.
 			pthread_mutex_lock(&server_ready_mutex);
-			commissioning_state = COMM_STATE_IDLE;
-			expected_commissioning_server_id = -1;
+			is_new_server_ready = false;
+			commissioning_state = COMM_STATE_PENDING;
+			expected_commissioning_server_id = new_server_id;
 			recheck_decommission_after_cancel = false;
-			pthread_mutex_unlock(&server_ready_mutex);
-			clear_commissioning_start(new_server_id);
-			slog_error("HERCULES_ERR_FORK_SLURM_COMISSIONING: failed to fork for server %d", new_server_id);
-			perror("HERCULES_ERR_FORK_SLURM_COMISSIONING");
-			comissioning_on.store(false, std::memory_order_release);
-			free(arguments);
-			return NULL;
-		}
-		else if (pid == 0)
-		{
-			// Child process: isolate in its own process group
-			// so drain cancellation revokes salloc cleanly.
-			setpgid(0, 0);
-			execl(script_path, script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
-			execlp("bash", "bash", script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
-			char error_msg[256] = {'\0'};
-			sprintf(error_msg, "HERCULES_ERR_EXECL_SLURM_SCRIPT: failed to exec %s", script_path);
-			slog_error("%s", error_msg);
-			perror(error_msg);
-			exit(-1);
-		}
-		else
-		{
-			// Ensure the child's process group exists from the parent
-			// side before any drain or shutdown signal arrives.
-			setpgid(pid, pid);
-			// Re-check commissioning_state before publishing the PID
-			// to close the race window if cancel or shutdown ran mid-fork().
-			pthread_mutex_lock(&server_ready_mutex);
-			bool still_pending = (commissioning_state == COMM_STATE_PENDING);
-			if (still_pending)
-			{
-				active_commissioning_pid.store(pid);
-			}
+			active_commissioning_pid.store(claimed_slot.pid);
 			pthread_mutex_unlock(&server_ready_mutex);
 
-			if (!still_pending)
+			record_commissioning_start(new_server_id, comm_start_time);
+			slog_malleability("[ApplicationProfile] Waiting for in-flight Slurm pre-allocation token=%" PRIu64 " (pid=%d) for server %d.", claimed_slot.token, (int)claimed_slot.pid, new_server_id);
+			fprintf(stderr, "[ApplicationProfile] Waiting for in-flight Slurm pre-allocation (pid=%d) for server %d.\n", (int)claimed_slot.pid, new_server_id);
+
+			auto wait_start = std::chrono::steady_clock::now();
+			int pre_status = 0;
+			bool pre_finished = false;
+			bool aborted_while_waiting = false;
+
+			// Non-blocking poll lets cancellation, shutdown, or timeout interrupt a queued salloc without waiting indefinitely.
+			while (!pre_finished)
 			{
-				// Already cancelled during fork(): kill the untracked
-				// child tree right away instead of leaving an orphan salloc.
-				terminate_commissioning_pid(pid);
+				pid_t wr = waitpid(claimed_slot.pid, &pre_status, WNOHANG);
+				if (wr == claimed_slot.pid)
+				{
+					pre_finished = true;
+					break;
+				}
+				if (wr == -1 && errno != EINTR)
+				{
+					pre_finished = true;
+					break;
+				}
+
+				pthread_mutex_lock(&server_ready_mutex);
+				bool cancelled = (commissioning_state == COMM_STATE_CANCELLED);
+				pthread_mutex_unlock(&server_ready_mutex);
+				double waited_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count();
+				if (cancelled || global_finish_threads || waited_sec >= 600.0)
+				{
+					aborted_while_waiting = true;
+					break;
+				}
+				// TODO: fix this.
+				usleep(50000);
+			}
+
+			if (aborted_while_waiting)
+			{
+				pthread_mutex_lock(&server_ready_mutex);
+				bool was_cancelled = (commissioning_state == COMM_STATE_CANCELLED);
+				bool do_recheck = recheck_decommission_after_cancel;
+				commissioning_state = COMM_STATE_IDLE;
+				expected_commissioning_server_id = -1;
+				recheck_decommission_after_cancel = false;
+				is_new_server_ready = false;
+				active_commissioning_pid.store(0);
+				pthread_mutex_unlock(&server_ready_mutex);
+
+				// Reap the aborted helper and scancel any allocation granted right before termination.
+				terminate_commissioning_pid(claimed_slot.pid);
+				waitpid(claimed_slot.pid, &pre_status, 0);
+				if (parse_prealloc_ready_file(claimed_slot.ready_file.c_str(), &claimed_slot))
+				{
+					cancel_slurm_job_id(claimed_slot.slurm_job_id.c_str());
+				}
+				cleanup_prealloc_slot_files(claimed_slot);
+				clear_commissioning_start(new_server_id);
+				if (was_cancelled && do_recheck && !global_finish_threads)
+				{
+					slog_malleability("Pending pre-allocated commissioning cancelled cleanly; launching scale-down re-evaluation.");
+					fprintf(stderr, "[Metadata Server] Pending pre-allocated commissioning cancelled; evaluating memory scale-down.\n");
+					pthread_t decom_eval_thread;
+					if (pthread_create(&decom_eval_thread, NULL, run_memory_decommission_evaluation, (void *)arguments) == 0)
+					{
+						pthread_detach(decom_eval_thread);
+						return NULL;
+					}
+					perror("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+					slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+					fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE\n");
+				}
+				comissioning_on.store(false, std::memory_order_release);
+				free(arguments);
+				return NULL;
+			}
+
+			if (WIFEXITED(pre_status) && WEXITSTATUS(pre_status) == 0 && parse_prealloc_ready_file(claimed_slot.ready_file.c_str(), &claimed_slot))
+			{
+				// Promote to READY to run hercules_server via srun --jobid without issuing another salloc.
+				unlink(claimed_slot.ready_file.c_str());
+				claim_status = PREALLOC_CLAIM_READY;
 			}
 			else
 			{
-				slog_malleability("Slurm data server script spawned with PID %d for server ID %d (excluded: %s, meta PID: %s)", pid, new_server_id, exclude_nodes_str.c_str(), str_meta_pid);
+				// Fall back to standard on-demand salloc if the pre-allocation helper failed.
+				cleanup_prealloc_slot_files(claimed_slot);
+				pthread_mutex_lock(&server_ready_mutex);
+				active_commissioning_pid.store(0);
+				commissioning_state = COMM_STATE_IDLE;
+				expected_commissioning_server_id = -1;
+				recheck_decommission_after_cancel = false;
+				pthread_mutex_unlock(&server_ready_mutex);
+				slog_warn("[ApplicationProfile] In-flight pre-allocation token=%" PRIu64 " failed; falling back to on-demand salloc for server %d.", claimed_slot.token, new_server_id);
+				fprintf(stderr, "WARNING: [ApplicationProfile] In-flight pre-allocation failed; falling back to on-demand salloc for server %d.\n", new_server_id);
+				claim_status = PREALLOC_CLAIM_NONE;
 			}
-			// Do NOT call blocking waitpid here; salloc runs in foreground to keep allocation active.
+		}
+
+		if (claim_status == PREALLOC_CLAIM_READY)
+		{
+			char alloc_sec_str[64];
+			if (claimed_slot.slurm_alloc_sec >= 0.0)
+			{
+				snprintf(alloc_sec_str, sizeof(alloc_sec_str), "%.4f", claimed_slot.slurm_alloc_sec);
+			}
+			else
+			{
+				snprintf(alloc_sec_str, sizeof(alloc_sec_str), "NA");
+			}
+
+			// Abort and release the Slurm allocation if drain cancellation or shutdown arrived before launch.
+			pthread_mutex_lock(&server_ready_mutex);
+			bool cancelled_before_launch = (commissioning_state == COMM_STATE_CANCELLED || global_finish_threads != 0);
+			bool do_recheck = recheck_decommission_after_cancel;
+			if (cancelled_before_launch)
+			{
+				commissioning_state = COMM_STATE_IDLE;
+				expected_commissioning_server_id = -1;
+				recheck_decommission_after_cancel = false;
+				is_new_server_ready = false;
+				active_commissioning_pid.store(0);
+				pthread_mutex_unlock(&server_ready_mutex);
+
+				cancel_slurm_job_id(claimed_slot.slurm_job_id.c_str());
+				if (!claimed_slot.jobid_file.empty())
+				{
+					unlink(claimed_slot.jobid_file.c_str());
+				}
+				clear_commissioning_start(new_server_id);
+				if (do_recheck && !global_finish_threads)
+				{
+					pthread_t decom_eval_thread;
+					if (pthread_create(&decom_eval_thread, NULL, run_memory_decommission_evaluation, (void *)arguments) == 0)
+					{
+						pthread_detach(decom_eval_thread);
+						return NULL;
+					}
+					slog_error("HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE");
+					fprintf(stderr, "HERCULES_ERR_MEM_DECOM_EVAL_THREAD_CREATE\n");
+				}
+				comissioning_on.store(false, std::memory_order_release);
+				free(arguments);
+				return NULL;
+			}
+			is_new_server_ready = false;
+			commissioning_state = COMM_STATE_PENDING;
+			expected_commissioning_server_id = new_server_id;
+			recheck_decommission_after_cancel = false;
+			pthread_mutex_unlock(&server_ready_mutex);
+
+			record_commissioning_start(new_server_id, comm_start_time);
+			pid_t pid = fork();
+			if (pid == -1)
+			{
+				pthread_mutex_lock(&server_ready_mutex);
+				commissioning_state = COMM_STATE_IDLE;
+				expected_commissioning_server_id = -1;
+				recheck_decommission_after_cancel = false;
+				active_commissioning_pid.store(0);
+				pthread_mutex_unlock(&server_ready_mutex);
+				cancel_slurm_job_id(claimed_slot.slurm_job_id.c_str());
+				if (!claimed_slot.jobid_file.empty())
+				{
+					unlink(claimed_slot.jobid_file.c_str());
+				}
+				clear_commissioning_start(new_server_id);
+				slog_error("HERCULES_ERR_FORK_SLURM_PREALLOC_LAUNCH: failed to fork --launch-prealloc for server %d", new_server_id);
+				perror("HERCULES_ERR_FORK_SLURM_PREALLOC_LAUNCH");
+				comissioning_on.store(false, std::memory_order_release);
+				free(arguments);
+				return NULL;
+			}
+			else if (pid == 0)
+			{
+				// Isolate --launch-prealloc in its own process group so abort revokes srun and triggers scancel.
+				setpgid(0, 0);
+				execl(script_path, script_path, "--launch-prealloc", claimed_slot.slurm_job_id.c_str(), claimed_slot.hostname.c_str(), alloc_sec_str, str_server_id, str_num_active, conf_file, hercules_dir, log_dir, str_meta_pid, hercules_build_path, claimed_slot.jobid_file.c_str(), (char *)NULL);
+				execlp("bash", "bash", script_path, "--launch-prealloc", claimed_slot.slurm_job_id.c_str(), claimed_slot.hostname.c_str(), alloc_sec_str, str_server_id, str_num_active, conf_file, hercules_dir, log_dir, str_meta_pid, hercules_build_path, claimed_slot.jobid_file.c_str(), (char *)NULL);
+				slog_error("HERCULES_ERR_EXECL_SLURM_PREALLOC_SCRIPT: failed to exec %s", script_path);
+				fprintf(stderr, "HERCULES_ERR_EXECL_SLURM_PREALLOC_SCRIPT: failed to exec %s\n", script_path);
+				_exit(-1);
+			}
+			else
+			{
+				setpgid(pid, pid);
+				// Re-check COMM_STATE_PENDING to catch cancellation or shutdown that occurred mid-fork().
+				pthread_mutex_lock(&server_ready_mutex);
+				bool still_pending = (commissioning_state == COMM_STATE_PENDING);
+				if (still_pending)
+				{
+					active_commissioning_pid.store(pid);
+				}
+				pthread_mutex_unlock(&server_ready_mutex);
+
+				if (!still_pending)
+				{
+					terminate_commissioning_pid(pid);
+					cancel_slurm_job_id(claimed_slot.slurm_job_id.c_str());
+				}
+				else
+				{
+					slog_malleability("[ApplicationProfile] Launched server %d on pre-allocated Slurm job %s (host=%s, pid=%d).", new_server_id, claimed_slot.slurm_job_id.c_str(), claimed_slot.hostname.c_str(), (int)pid);
+					fprintf(stderr, "[ApplicationProfile] Launched server %d on pre-allocated Slurm job %s (host=%s, pid=%d).\n", new_server_id, claimed_slot.slurm_job_id.c_str(), claimed_slot.hostname.c_str(), (int)pid);
+				}
+			}
+		}
+		else
+		{
+			// Collect active data, metadata, and detached client nodes to exclude from Slurm allocation.
+			std::string exclude_nodes_str = build_slurm_exclude_nodes_list(arguments->args, imss_info_struct, NULL);
+			slog_malleability("Slurm commissioning exclude nodes list: %s", exclude_nodes_str.c_str());
+
+			// Fork child process to run slurm_data_server.sh with the exclude list in the background
+			pthread_mutex_lock(&server_ready_mutex);
+			is_new_server_ready = false;
+			commissioning_state = COMM_STATE_PENDING;
+			expected_commissioning_server_id = new_server_id;
+			recheck_decommission_after_cancel = false;
+			pthread_mutex_unlock(&server_ready_mutex);
+
+			record_commissioning_start(new_server_id, comm_start_time);
+			pid_t pid = fork();
+			if (pid == -1)
+			{
+				pthread_mutex_lock(&server_ready_mutex);
+				commissioning_state = COMM_STATE_IDLE;
+				expected_commissioning_server_id = -1;
+				recheck_decommission_after_cancel = false;
+				pthread_mutex_unlock(&server_ready_mutex);
+				clear_commissioning_start(new_server_id);
+				slog_error("HERCULES_ERR_FORK_SLURM_COMISSIONING: failed to fork for server %d", new_server_id);
+				perror("HERCULES_ERR_FORK_SLURM_COMISSIONING");
+				comissioning_on.store(false, std::memory_order_release);
+				free(arguments);
+				return NULL;
+			}
+			else if (pid == 0)
+			{
+				// Child process: isolate in its own process group
+				// so drain cancellation revokes salloc cleanly.
+				setpgid(0, 0);
+				execl(script_path, script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
+				execlp("bash", "bash", script_path, str_server_id, str_num_active, conf_file, hercules_dir, partition, account, log_dir, exclude_nodes_str.c_str(), str_meta_pid, hercules_build_path, (char *)NULL);
+				char error_msg[256] = {'\0'};
+				sprintf(error_msg, "HERCULES_ERR_EXECL_SLURM_SCRIPT: failed to exec %s", script_path);
+				slog_error("%s", error_msg);
+				perror(error_msg);
+				exit(-1);
+			}
+			else
+			{
+				// Ensure the child's process group exists from the parent
+				// side before any drain or shutdown signal arrives.
+				setpgid(pid, pid);
+				// Re-check commissioning_state before publishing the PID
+				// to close the race window if cancel or shutdown ran mid-fork().
+				pthread_mutex_lock(&server_ready_mutex);
+				bool still_pending = (commissioning_state == COMM_STATE_PENDING);
+				if (still_pending)
+				{
+					active_commissioning_pid.store(pid);
+				}
+				pthread_mutex_unlock(&server_ready_mutex);
+
+				if (!still_pending)
+				{
+					// Already cancelled during fork(): kill the untracked
+					// child tree right away instead of leaving an orphan salloc.
+					terminate_commissioning_pid(pid);
+				}
+				else
+				{
+					slog_malleability("Slurm data server script spawned with PID %d for server ID %d (excluded: %s, meta PID: %s)", pid, new_server_id, exclude_nodes_str.c_str(), str_meta_pid);
+				}
+				// Do NOT call blocking waitpid here; salloc runs in foreground to keep allocation active.
+			}
 		}
 	}
 	else

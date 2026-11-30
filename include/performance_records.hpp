@@ -153,6 +153,25 @@ double get_application_profile_elapsed_sec();
 bool has_due_application_profile_event();
 
 /**
+ * @brief Checks whether any scheduled application profile event is due, advancing scale-up events by scaleup_lead_sec.
+ *
+ * @param current_servers Number of currently active data servers.
+ * @param scaleup_lead_sec Lead time in seconds before trigger_sec to start scale-up deployment.
+ * @return true if the profile is active, t0 is initialized, and at least one unexecuted event is due.
+ */
+bool has_due_application_profile_event(int32_t current_servers, int32_t scaleup_lead_sec);
+
+/**
+ * @brief Computes the total number of remaining commissioning steps across all unexecuted profile events.
+ *
+ * @param current_servers Number of currently active data servers.
+ * @param min_servers_allowed Configured minimum data servers.
+ * @param upper_bound_servers Configured maximum data servers.
+ * @return int32_t Total remaining positive scale-up deltas across the profile.
+ */
+int32_t compute_remaining_profile_commissionings(int32_t current_servers, int32_t min_servers_allowed, int32_t upper_bound_servers);
+
+/**
  * @brief Computes a deterministic 64-bit FNV-1a hash from the application and topology signature.
  *
  * @param cfg Configuration arguments containing application name, client count, and Hercules parameters.
