@@ -1,6 +1,6 @@
 #!/bin/bash
 ## Hercules ad hoc file system deployment script.
-## Last modification: 01/09/2026
+## Last modification: 03/12/2026
 ## Genaro Sanchez-Gallegos
 ## Javier Garcia-Blas
 ## Jesus Carretero
@@ -172,6 +172,10 @@ WakeUpServers() {
         START_FILE="${HERCULES_TEMPORAL_PATH}/d-hercules-$REAL_ID-start"
         RM="rm -f ${START_FILE}"
         COMMAND="${HERCULES_BUILD_PATH}/hercules_server d ${REAL_ID} ${INIT_HERCULES_NUM_DATA}"
+        # Checks if the binding script exists.
+        if [ -r "${HERCULES_BINDING_SCRIPT}" ]; then
+            COMMAND="bash ${HERCULES_BINDING_SCRIPT} --server --server-cpus ${HERCULES_SERVER_CPUS} -- ${COMMAND}"
+        fi
         if [[ "${SLURM}" -eq "0" ]]; then
             if [ "${node}" == "localhost" ] || [ "${node}" == "127.0.0.1" ] || [ "${node}" == "$(hostname)" ]; then
                 ( rm -f "${START_FILE}" )
@@ -201,7 +205,7 @@ WakeUpServers() {
             if [[ "${VERBOSE}" -eq "1" ]]; then
                 echo "[+] Starting data server $REAL_ID on $node..."
             fi
-            srun --nodelist="${node}" --ntasks=1 --nodes=1 --cpus-per-task=4 --mem=0 --overlap --jobid="${SLURM_JOB_ID}" bash -c "export HERCULES_CONF=${CURR_HERCULES_CONF_FILE}; export HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}'; export HERCULES_SERVER_LAUNCH_NS='${LAUNCH_NS}'; ${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE}" &
+            srun --nodelist="${node}" --ntasks=1 --nodes=1 --cpus-per-task=${HERCULES_SERVER_CPUS} --mem=0 --overlap --jobid="${SLURM_JOB_ID}" bash -c "export HERCULES_CONF=${CURR_HERCULES_CONF_FILE}; export HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}'; export HERCULES_SERVER_LAUNCH_NS='${LAUNCH_NS}'; ${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE}" &
         fi
         i=$(($i+1))
     done
@@ -624,6 +628,25 @@ if [ -z "$INIT_HERCULES_NUM_DATA" ] || [ "$INIT_HERCULES_NUM_DATA" = "0" ] ; the
     INIT_HERCULES_NUM_DATA=$HERCULES_NUM_DATA
     echo "INIT_HERCULES_NUM_DATA = ${INIT_HERCULES_NUM_DATA}"
 fi
+
+# Resolve and validate CPU cores reserved per Hercules server.
+DEFAULT_CPUS=5
+CONF_SERVER_CPUS=$(grep "^[[:space:]]*SERVER_CPUS[[:space:]]*=" "${CURR_HERCULES_CONF_FILE}" | head -1 | awk '{print $3}')
+if [ -n "${HERCULES_SERVER_CPUS}" ]; then
+    SERVER_CPUS_RAW="${HERCULES_SERVER_CPUS}"
+elif [ -n "${CONF_SERVER_CPUS}" ]; then
+    SERVER_CPUS_RAW="${CONF_SERVER_CPUS}"
+else
+    SERVER_CPUS_RAW="$DEFAULT_CPUS"
+fi
+if ! [[ "${SERVER_CPUS_RAW}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[Warning] Invalid SERVER_CPUS '${SERVER_CPUS_RAW}' in configuration; falling back to $DEFAULT_CPUS." >&2
+    HERCULES_SERVER_CPUS="$DEFAULT_CPUS"
+else
+    HERCULES_SERVER_CPUS="${SERVER_CPUS_RAW}"
+fi
+export HERCULES_SERVER_CPUS
+HERCULES_BINDING_SCRIPT="${HERCULES_BASH_PATH}/hercules_binding.sh"
 
 # If slurm is not used on initial deployment, verify hostfiles.
 SERVERS_HOSTFILES_OPTION=0
@@ -1158,6 +1181,9 @@ do
     START_FILE="${HERCULES_TEMPORAL_PATH}/m-hercules-$i-start"
     RM="rm -f ${START_FILE}"
     COMMAND="${HERCULES_BUILD_PATH}/hercules_server m ${i}"
+    if [ -r "${HERCULES_BINDING_SCRIPT}" ]; then
+        COMMAND="bash ${HERCULES_BINDING_SCRIPT} --server --server-cpus ${HERCULES_SERVER_CPUS} -- ${COMMAND}"
+    fi
     META_EXPORT_CLIENT_HOSTFILE=""
     META_INLINE_CLIENT_HOSTFILE=""
     if [[ -n "${HERCULES_MPI_HOSTFILE_NAME}" ]]; then
@@ -1200,7 +1226,7 @@ do
         # For example, if the header on the deployment script is "#SBATCH --cpus-per-task=36",
         # a valid entry here is "--cpus-per-task =18". This allows the execution of the next step 
         # "WaitForServers", which is being executed on the same node as the server task.
-        srun  -N 1 -n 1 --cpus-per-task=4 -w $node -- bash -c "export HERCULES_CONF=${CURR_HERCULES_CONF_FILE}; export HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}'; ${META_EXPORT_CLIENT_HOSTFILE}${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE}" &
+        srun  -N 1 -n 1 --cpus-per-task=${HERCULES_SERVER_CPUS} -w $node -- bash -c "export HERCULES_CONF=${CURR_HERCULES_CONF_FILE}; export HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}'; ${META_EXPORT_CLIENT_HOSTFILE}${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE}" &
         set +x 
     fi
     i=$((i+1))
@@ -1278,12 +1304,16 @@ echo "[-] Data servers started in $runtime seconds"
 #module avail
 #whereis mpiexec
 ## Search for the mpi distribution installed.
-for MPI_DS in {"open-mpi","mpich","Intel"}
+MPI_VERSION_OUT=$(mpiexec --version 2>&1 || true)
+for MPI_DS in "open-mpi" "Intel" "mpich" "HYDRA"
 do
-    RET=$(mpiexec --version | grep -c "${MPI_DS}")
-    if [ $RET -gt 0 ]; then
+    RET=$(echo "${MPI_VERSION_OUT}" | grep -ic "${MPI_DS}")
+    if [ "$RET" -gt 0 ]; then
+        if [ "${MPI_DS}" = "HYDRA" ]; then
+            MPI_DS="mpich"
+        fi
         echo "[+] MPI distribution found; ${MPI_DS}"
-        break;
+        break
     fi
     MPI_DS=''
 done
@@ -1297,18 +1327,28 @@ case $MPI_DS in
         export HERCULES_MPI_HOSTFILE_DEF="-hostfile "
         export HERCULES_MPI_PPN="-npernode "
         export HERCULES_MPI_NP="-np "
+        export HERCULES_MPI_BIND="--bind-to none"
 
     ;;
-    "mpich" | "impi")
+    "mpich")
         # echo "[+] Option mpich | impi"
         export HERCULES_MPI_ENV_DEF="-env"
         export HERCULES_MPI_HOSTFILE_DEF="-f="
         export HERCULES_MPI_PPN="-ppn="
         export HERCULES_MPI_NP="-np="
+        export HERCULES_MPI_BIND="-bind-to none"
+    ;;
+    "impi" | "Intel")
+        export HERCULES_MPI_ENV_DEF="-env"
+        export HERCULES_MPI_HOSTFILE_DEF="-f="
+        export HERCULES_MPI_PPN="-ppn="
+        export HERCULES_MPI_NP="-np="
+        export HERCULES_MPI_BIND="-genv I_MPI_PIN 0"
     ;;
     *)
         # Check!
         echo "[WARNING] No mpi distribution found"
+        export HERCULES_MPI_BIND=""
         # exit 1
     ;;
 esac
@@ -1323,6 +1363,13 @@ export "HERCULES_ALLOC_DATA_HOSTFILE=${HERCULES_ALLOC_DATA_HOSTFILE}"
 export "HERCULES_MPI_HOSTFILE_NAME=${HERCULES_MPI_HOSTFILE_NAME}"
 export "HERCULES_FULL_HOSTFILE=${FULL_HOSTFILE}"
 export "HERCULES_ATTACHED=${ATTACHED}"
+export "HERCULES_SRUN_CPU_BIND=--cpu-bind=none"
+export "HERCULES_BINDING_SCRIPT=${HERCULES_BINDING_SCRIPT}"
+if [ -r "${HERCULES_BINDING_SCRIPT}" ]; then
+    export "HERCULES_BINDING_CLIENT=bash ${HERCULES_BINDING_SCRIPT} --client --server-cpus ${HERCULES_SERVER_CPUS} --attached ${ATTACHED:-1} --"
+else
+    export "HERCULES_BINDING_CLIENT="
+fi
 if [ -n "${MALLEABILITY_METRIC}" ]; then
     export HERCULES_MALLEABILITY_METRIC="${MALLEABILITY_METRIC}"
 fi
@@ -1349,6 +1396,10 @@ unset NUM_NODES_FOR_CLIENTS
 unset NUM_CLIENTS_PER_NODE
 # unset HERCULES_BLOCK_SIZE
 unset STORAGE_SIZE
+unset DEFAULT_CPUS
+unset CONF_SERVER_CPUS
+unset SERVER_CPUS_RAW
+unset MPI_VERSION_OUT
 
 
 # if [[ "$SLURM" -eq "0" ]]; then
