@@ -91,12 +91,15 @@ join_by_comma() {
     JOINED_CSV="$*"
 }
 
-# Determines the local short hostname by stripping domain suffixes from HOSTNAME or hostname output, 
-# falling back to localhost if unavailable for logs.
+# Determines the local short hostname from kernel hostname or hostname output,
+# avoiding stale inherited HOSTNAME values across remote MPI ranks.
 resolve_short_host() {
-    local host="${HOSTNAME:-}"
+    local host=""
+    if [[ -r "${PROC_DIR}/sys/kernel/hostname" ]]; then
+        { IFS= read -r host < "${PROC_DIR}/sys/kernel/hostname"; } 2>/dev/null || host=""
+    fi
     if [[ -z "${host}" ]]; then
-        host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "localhost")
+        host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo "${HOSTNAME:-localhost}")
     fi
     SHORT_HOST="${host%%.*}"
     if [[ -z "${SHORT_HOST}" ]]; then
