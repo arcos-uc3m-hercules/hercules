@@ -16,6 +16,7 @@ ADD_EXECUTABLE( hercules_server
 		../src/records.cpp
 		../src/arg_parser.c
 		../src/slog.c
+		../src/snapshot.c
 		../src/map_server_eps.cpp
 		../src/cfg_parse.c
 		../src/crc.c
@@ -39,6 +40,7 @@ ADD_LIBRARY( hercules_static STATIC
 		../src/records.cpp
 		../src/map_ep.cpp
 		../src/slog.c
+		../src/snapshot.c
 		../src/map_server_eps.cpp
 		../src/shared_memory.c
 		../src/malleability.cpp
@@ -56,6 +58,7 @@ ADD_LIBRARY( hercules_shared SHARED
 		../src/records.cpp
 		../src/map_ep.cpp
 		../src/slog.c
+		../src/snapshot.c
 		../src/map_server_eps.cpp
 		../src/shared_memory.c
 		../src/hierarchical_records.cpp

@@ -1455,8 +1455,12 @@ static bool should_snapshot_file(const std::string &file_path, const std::vector
 /**
  * @brief Copy all data stored in Hercules FOLLOWING a Posix format file.
  */
-int32_t map_records::SnapshotProducer(uint64_t block_size, const char *snapshot_dir, int finish, int server_id, char *data_hostname, struct arguments args)
+int32_t map_records::SnapshotProducer(uint64_t block_size, const char *snapshot_dir, int finish, int server_id, char *data_hostname, struct arguments args, size_t *out_bytes)
 {
+	if (out_bytes != nullptr)
+	{
+		*out_bytes = 0;
+	}
 	clock_t t;
 	double parcial_time_taken = 0.0, time_taken_for_writting = 0.0, time_taken_for_merge = 0.0, time_taken_for_collecting = 0.0;
 	int pos = 0, ret = 0, fd = -1, block_number = 0, continue_exe = 0;
@@ -1621,8 +1625,11 @@ int32_t map_records::SnapshotProducer(uint64_t block_size, const char *snapshot_
 			t = clock();
 			int fd = Open_file(snapshot_dir, file_name.c_str());
 			ssize_t written_bytes_in_disk = Write_2_disk(fd, full_data_from_file, size_of_merge_data, 0);
-			fprintf(stderr, "Writting %lu bytes to disk from %d servers with the name %s, written_bytes_in_disk=%zd\n",
-				size_of_merge_data, active_data_servers, file_name.c_str(), written_bytes_in_disk);
+			if (out_bytes != nullptr && written_bytes_in_disk > 0)
+			{
+				*out_bytes = (size_t)written_bytes_in_disk;
+			}
+			slog_debug("[SnapshotProducer] Writing %lu bytes to disk from %d servers for %s, written_bytes_in_disk=%zd", size_of_merge_data, active_data_servers, file_name.c_str(), written_bytes_in_disk);
 
 			Close_file(fd, "HERCULES_ERR_SNAPSHOT_CLOSE_FILE");
 			t = clock() - t;

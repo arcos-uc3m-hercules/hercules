@@ -10,6 +10,7 @@
 #include "records.hpp"
 #include "shared_memory.h"
 #include "slog.h"
+#include "snapshot.h"
 #include "utils.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -7242,8 +7243,14 @@ void *Snapshot(void *th_argv)
 
 	// Timing variables to measure snapshot operations
 	size_t snapshot_ops_count = 0;
+	size_t total_snapshot_bytes = 0;
 	clock_t total_producer_cpu_ticks = 0;
 	double total_producer_wall_sec = 0.0;
+
+	time_t last_report_sec = 0;
+	size_t window_ops = 0;
+	size_t window_bytes = 0;
+	double window_wall_sec = 0.0;
 
 	struct timespec ts_session_start = {0, 0};
 	clock_t cpu_session_start = 0;
@@ -7277,11 +7284,11 @@ void *Snapshot(void *th_argv)
 		// while others are still connecting.
 
 		struct timespec ts_prod_start, ts_prod_end;
+		size_t file_bytes = 0;
 		clock_t t_prod_start = clock();
 		clock_gettime(CLOCK_MONOTONIC, &ts_prod_start);
 
-		TIMING_NO_RETURN(
-		    ret = map->SnapshotProducer(BLOCK_SIZE, snapshot_dir, global_finish_snapshot, arguments->args->id, arguments->args->data_hostname, *arguments->args), "SnapshotProducer", arguments->thread_id);
+		TIMING_NO_RETURN(ret = map->SnapshotProducer(BLOCK_SIZE, snapshot_dir, global_finish_snapshot, arguments->args->id, arguments->args->data_hostname, *arguments->args, &file_bytes), "SnapshotProducer", arguments->thread_id);
 
 		clock_gettime(CLOCK_MONOTONIC, &ts_prod_end);
 		clock_t t_prod_end = clock();
@@ -7290,20 +7297,43 @@ void *Snapshot(void *th_argv)
 		{
 			double iter_wall = (ts_prod_end.tv_sec - ts_prod_start.tv_sec) + (ts_prod_end.tv_nsec - ts_prod_start.tv_nsec) / 1e9;
 			clock_t iter_cpu = t_prod_end - t_prod_start;
+			time_t now_sec = time(NULL);
 			if (!session_started)
 			{
+				char ts_buf[32];
+				format_snapshot_ctime(now_sec, ts_buf, sizeof(ts_buf));
+				fprintf(stderr, "[%s] [Snapshot] Server %d: Session started\n", ts_buf, server_id);
 				clock_gettime(CLOCK_MONOTONIC, &ts_session_start);
 				cpu_session_start = t_prod_start;
 				session_started = 1;
 			}
 			snapshot_ops_count++;
+			total_snapshot_bytes += file_bytes;
 			total_producer_wall_sec += iter_wall;
 			total_producer_cpu_ticks += iter_cpu;
-			fprintf(stderr, "[Snapshot] Server %d snapshotted file #%zu in %.6f s (CPU: %.6f s)\n", server_id, snapshot_ops_count, iter_wall, ((double)iter_cpu) / CLOCKS_PER_SEC);
+			slog_debug("[Snapshot] Server %d snapshotted file #%zu (%zu bytes) in %.6f s (CPU: %.6f s)", server_id, snapshot_ops_count, file_bytes, iter_wall, ((double)iter_cpu) / CLOCKS_PER_SEC);
+			if (window_ops > 0 && now_sec != last_report_sec)
+			{
+				emit_snapshot_window_report(server_id, last_report_sec, window_ops, window_bytes, window_wall_sec);
+				window_ops = 0;
+				window_bytes = 0;
+				window_wall_sec = 0.0;
+			}
+			last_report_sec = now_sec;
+			window_ops++;
+			window_bytes += file_bytes;
+			window_wall_sec += iter_wall;
 		}
 
 		if (ret != 1)
 		{
+			if (window_ops > 0)
+			{
+				emit_snapshot_window_report(server_id, last_report_sec, window_ops, window_bytes, window_wall_sec);
+				window_ops = 0;
+				window_bytes = 0;
+				window_wall_sec = 0.0;
+			}
 			if (global_finish_snapshot == SNAPSHOT_STATE_STOP_REQUESTED)
 			{
 				slog_debug("[SnapshotProducer] Stop requested and producer queue drained, exiting producer loop");
@@ -7365,13 +7395,15 @@ void *Snapshot(void *th_argv)
 
 	double total_effective_wall_sec = total_producer_wall_sec + join_wall_sec;
 	double total_effective_cpu_sec = ((double)(total_producer_cpu_ticks + join_cpu_ticks)) / CLOCKS_PER_SEC;
+	double avg_snapshot_mibs = (total_effective_wall_sec > 0.0) ? (((double)total_snapshot_bytes / (1024.0 * 1024.0)) / total_effective_wall_sec) : 0.0;
+	char ts_end_buf[32];
+	format_snapshot_ctime(time(NULL), ts_end_buf, sizeof(ts_end_buf));
 
-	fprintf(stderr, "[Snapshot] Snapshot Timing Report (Server %d) \n", server_id);
-	fprintf(stderr, "[Snapshot] Files snapshotted: %zu\n", snapshot_ops_count);
+	fprintf(stderr, "[%s] [Snapshot] Snapshot Timing Report (Server %d)\n", ts_end_buf, server_id);
+	fprintf(stderr, "[Snapshot] Files snapshotted: %zu, total_bytes=%zu, avg_throughput=%.2f MiB/s\n", snapshot_ops_count, total_snapshot_bytes, avg_snapshot_mibs);
 	fprintf(stderr, "[Snapshot] Total effective snapshot time: %.6f seconds (CPU time: %.6f seconds)\n", total_effective_wall_sec, total_effective_cpu_sec);
 	fprintf(stderr, "[Snapshot]   - Producer write/merge time: %.6f seconds (CPU: %.6f seconds)\n", total_producer_wall_sec, ((double)total_producer_cpu_ticks) / CLOCKS_PER_SEC);
-	fprintf(stderr, "[Snapshot]   - Consumer synchronization time: %.6f seconds (CPU: %.6f seconds)\n",
-		join_wall_sec, ((double)join_cpu_ticks) / CLOCKS_PER_SEC);
+	fprintf(stderr, "[Snapshot]   - Consumer synchronization time: %.6f seconds (CPU: %.6f seconds)\n", join_wall_sec, ((double)join_cpu_ticks) / CLOCKS_PER_SEC);
 
 	if (session_started)
 	{

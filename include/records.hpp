@@ -119,7 +119,7 @@ class map_records
 	// int32_t memory2disk(uint64_t block_size, const char *checkpoint_dir, int finish, int server_id);
 	// int32_t Checkpoint(uint64_t block_size, const char *checkpoint_dir, int finish, int, char *, struct arguments args);
 	int32_t Checkpoint(uint64_t block_size, const char *checkpoint_dir, int finish, int server_id, char *data_hostname, struct arguments args);
-	int32_t SnapshotProducer(uint64_t block_size, const char *snapshot_dir, int finish, int server_id, char *data_hostname, struct arguments args);
+	int32_t SnapshotProducer(uint64_t block_size, const char *snapshot_dir, int finish, int server_id, char *data_hostname, struct arguments args, size_t *out_bytes = nullptr);
 	int32_t SnapshotConsumer(int finish, int server_id, char *data_hostname, struct arguments args);
 	size_t get_snapshot_consumer_size();
 	size_t get_snapshot_producer_size();
