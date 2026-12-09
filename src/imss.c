@@ -199,6 +199,10 @@ void key_destroy_func(gpointer data)
 
 GHashTable *FindCorrespondingHashTable(const char *dataset_uri)
 {
+	if (pool_hash_tables_datasetd == NULL || dataset_uri == NULL)
+	{
+		return NULL;
+	}
 	pthread_mutex_lock(&pool_mutex);
 	char parent_dir[PATH_MAX] = {0};
 	find_last_parent_dir(dataset_uri, parent_dir);
@@ -2980,7 +2984,8 @@ int32_t create_dataset(char *dataset_uri,
 		       int32_t n_servers,
 		       char *link,
 		       int opened,
-		       char file_type)
+		       char file_type,
+		       const struct stat *initial_stat)
 {
 	int ret = 0;
 	ucp_ep_h ep;
@@ -3082,7 +3087,8 @@ int32_t create_dataset(char *dataset_uri,
 	}
 
 	// Dataset metadata request. To know if the dataset already exists.
-	ret = stat_dataset(dataset_uri, &new_dataset, opened);
+	bool force_create_refresh = (get_policy_number(policy) == LOCAL_) || (opened == 1 && TO_RECORD_INTERVALS);
+	ret = stat_dataset_with_refresh(dataset_uri, &new_dataset, opened, force_create_refresh);
 	slog_debug("ret=%d", ret);
 	if (ret == 1 || ret == -3)
 	{ // 1: The dataset exists in the local GArray.
@@ -3143,6 +3149,18 @@ int32_t create_dataset(char *dataset_uri,
 			return -1;
 		}
 		new_dataset->owner_server_id = local_srv;
+	}
+
+	// Fills the initial stat struc.
+	if (initial_stat != NULL)
+	{
+		new_dataset->initial_stat = *initial_stat;
+		new_dataset->has_initial_stat = 1;
+	}
+	else
+	{
+		memset(&new_dataset->initial_stat, 0, sizeof(struct stat));
+		new_dataset->has_initial_stat = 0;
 	}
 	new_dataset->size = 0;
 
@@ -3249,6 +3267,7 @@ int32_t create_dataset(char *dataset_uri,
 		pthread_mutex_unlock(&lock_network);
 		perror("HERCULES_ERR_CREATEDATASET_SENDREQ");
 		slog_error("HERCULES_ERR_CREATEDATASET_SENDREQ");
+		free(new_dataset);
 		return -1;
 	}
 
@@ -3259,41 +3278,77 @@ int32_t create_dataset(char *dataset_uri,
 		pthread_mutex_unlock(&lock_network);
 		slog_error("HERCULES_ERR_CREATEDATASET_SENDSTREAM");
 		perror("HERCULES_ERR_CREATEDATASET_SENDSTREAM");
+		free(new_dataset);
 		return -1;
 	}
 
 	// ack from the server.
 	size_t msg_length = get_recv_data_length(ucp_worker_meta, local_meta_uid);
+	if (msg_length == 0)
+	{
+		pthread_mutex_unlock(&lock_network);
+		perror("HERCULES_ERR_CREATE_DATASET_INVALID_MSG_LENGTH");
+		slog_error("HERCULES_ERR_CREATE_DATASET_INVALID_MSG_LENGTH");
+		free(new_dataset);
+		return -1;
+	}
 	char *response_buffer = (char *)malloc((msg_length + 1) * sizeof(char));
+	if (response_buffer == NULL)
+	{
+		pthread_mutex_unlock(&lock_network);
+		perror("HERCULES_ERR_CREATE_DATASET_ALLOC_RESPONSE");
+		slog_error("HERCULES_ERR_CREATE_DATASET_ALLOC_RESPONSE");
+		free(new_dataset);
+		return -1;
+	}
 
 	msg_length = recv_data(ucp_worker_meta, ep, response_buffer, msg_length, local_meta_uid, SYNC);
 	response_buffer[msg_length] = '\0';
 	slog_debug(" after recv_data, msg_length=%zu", msg_length);
 	if (msg_length == 0)
 	{
-		// pthread_mutex_unlock(&lock_network);
+		pthread_mutex_unlock(&lock_network);
 		perror("HERCULES_ERR_CREATE_DATASET_RECV_DATA_ACK_RESPONSE");
 		slog_error("HERCULES_ERR_CREATE_DATASET_RECV_DATA_ACK_RESPONSE");
 		free(response_buffer);
+		free(new_dataset);
 		return -1;
 	}
 	slog_debug(" result=%s, msg_length=%zu", response_buffer, msg_length);
 
-	// Parse inode from response: format is "MSG_OK_OP <inode>"
+	// Parse confirmation reply: "<MSG_OK_OP|MSG_EXIST_OP|MSG_ERROR_OP> <inode> <owner_server_id>".
 	ino_t server_inode = 0;
+	int32_t server_owner = -1;
 	char msg_ok[64] = {0};
-	if (sscanf(response_buffer, "%63s %lu", msg_ok, &server_inode) == 2)
+	int parsed_fields = sscanf(response_buffer, "%63s %lu %d", msg_ok, &server_inode, &server_owner);
+	free(response_buffer);
+	pthread_mutex_unlock(&lock_network);
+
+	if (parsed_fields >= 1 && !strcmp(msg_ok, MSG_EXIST_OP))
 	{
-		slog_debug("Received inode from server: %lu", server_inode);
+		slog_debug("Concurrent create_dataset lost race for %s (existing owner_server_id=%d)", dataset_uri, server_owner);
+		free(new_dataset);
+		return -EEXIST;
+	}
+	if (parsed_fields >= 1 && !strcmp(msg_ok, MSG_ERROR_OP))
+	{
+		slog_error("HERCULES_ERR_CREATE_DATASET_METADATA_ERROR: metadata server rejected SET for %s", dataset_uri);
+		fprintf(stderr, "HERCULES_ERR_CREATE_DATASET_METADATA_ERROR: metadata server rejected SET for %s\n", dataset_uri);
+		free(new_dataset);
+		return -1;
+	}
+	if (parsed_fields >= 2)
+	{
+		slog_debug("Received inode from server: %lu (owner=%d)", server_inode, server_owner);
 	}
 	else
 	{
-		slog_warn("Failed to parse inode from server response: %s", response_buffer);
+		slog_warn("Failed to parse inode from server response for %s", dataset_uri);
 	}
-
-	free(response_buffer);
-
-	pthread_mutex_unlock(&lock_network);
+	if (new_dataset->has_initial_stat)
+	{
+		new_dataset->initial_stat.st_ino = server_inode;
+	}
 
 	// slog_live("[IMSS] dataset_create: sent dataset_info");
 	// Initialize dataset fields monitoring the dataset itself if it is a LOCAL one.
@@ -3527,7 +3582,18 @@ int32_t release_dataset(const char *dataset_uri)
 	{
 		return -1;
 	}
-	remove_dataset_entry(parent_subdir_children_table, dataset_uri);
+	pthread_mutex_lock(&pool_mutex);
+	dataset_info *cached_ds = (dataset_info *)g_hash_table_lookup(parent_subdir_children_table, dataset_uri);
+	if (cached_ds != NULL)
+	{
+		if (curr_dataset == cached_ds)
+		{
+			curr_dataset = NULL;
+		}
+		ClearIntervalsStructure(cached_ds);
+		g_hash_table_remove(parent_subdir_children_table, dataset_uri);
+	}
+	pthread_mutex_unlock(&pool_mutex);
 
 	// fprintf(stderr, "Before Removing %s, datasetd->len=%d\n", rel_dataset.uri_, datasetd->len);
 	// g_array_remove_index(datasetd, dataset_id);
@@ -3549,11 +3615,7 @@ int32_t release_dataset(const char *dataset_uri)
 int32_t clear_dataset(const char *dataset_uri)
 {
 	slog_debug("Clearing dataset %s", dataset_uri);
-	if (curr_dataset != NULL)
-	{
-		ClearIntervalsStructure(curr_dataset);
-	}
-	remove_dataset_entry(datasetd, dataset_uri);
+	release_dataset(dataset_uri);
 	return 0;
 }
 
@@ -4408,6 +4470,48 @@ int32_t unlink_dataset(const char *dataset_uri, int32_t dataset_id, int deep)
 	return ret;
 }
 
+// Ensure dataset metadata is present and refreshed in the local pool before
+// unlinking without updating n_open.
+int32_t ensure_dataset_cached_for_unlink(const char *dataset_uri)
+{
+	if (dataset_uri == NULL)
+	{
+		slog_error("HERCULES_ERR_ENSURE_UNLINK_CACHE_NULL_URI");
+		fprintf(stderr, "HERCULES_ERR_ENSURE_UNLINK_CACHE_NULL_URI\n");
+		return -1;
+	}
+	dataset_info *ds = NULL;
+	bool force_refresh = (curr_imss.info.session_plcy == LOCAL_ || TO_RECORD_INTERVALS);
+	int32_t stat_ret = stat_dataset_with_refresh(dataset_uri, &ds, 0, force_refresh);
+	if (stat_ret == -2)
+	{
+		return -ENOENT;
+	}
+	if (stat_ret == -1 || ds == NULL)
+	{
+		slog_error("HERCULES_ERR_ENSURE_UNLINK_CACHE_STAT: failed for %s (ret=%d)", dataset_uri, stat_ret);
+		fprintf(stderr, "HERCULES_ERR_ENSURE_UNLINK_CACHE_STAT: failed for %s (ret=%d)\n", dataset_uri, stat_ret);
+		return -1;
+	}
+	if (stat_ret == -3)
+	{
+		int32_t assoc_idx = imss_check((char *)dataset_uri);
+		if (assoc_idx < 0 || imssd == NULL || assoc_idx >= (int32_t)imssd->len)
+		{
+			ClearIntervalsStructure(ds);
+			free(ds);
+			slog_error("HERCULES_ERR_ENSURE_UNLINK_CACHE_IMSS: invalid IMSS association for %s (idx=%d)", dataset_uri, assoc_idx);
+			fprintf(stderr, "HERCULES_ERR_ENSURE_UNLINK_CACHE_IMSS: invalid IMSS association for %s (idx=%d)\n", dataset_uri, assoc_idx);
+			return -1;
+		}
+		ds->imss_d = assoc_idx;
+		ds->local_conn = g_array_index(imssd, imss, assoc_idx).conns.matching_server;
+		add_dataset_entry_in_pool(dataset_uri, ds);
+	}
+	curr_dataset = ds;
+	return 0;
+}
+
 // Method deleting a dataset.
 int32_t delete_dataset(const char *dataset_uri, int32_t dataset_id, int is_dir)
 {
@@ -4472,7 +4576,14 @@ int32_t delete_dataset(const char *dataset_uri, int32_t dataset_id, int is_dir)
 	}
 
 	// char result[msg_length];
-	void *result = malloc(msg_length);
+	void *result = calloc(1, msg_length + 1);
+	if (result == NULL)
+	{
+		pthread_mutex_unlock(&lock_network);
+		perror("HERCULES_ERR_DEL_DATASET_MALLOC");
+		slog_error("HERCULES_ERR_DEL_DATASET_MALLOC");
+		return -1;
+	}
 	msg_length = recv_data(ucp_worker_meta, ep, result, msg_length, local_meta_uid, 0);
 	// msg_length = recv_data_opt(ucp_worker_meta, ep, result, msg_length, local_meta_uid, 0);
 	if (msg_length == 0)
@@ -4486,12 +4597,14 @@ int32_t delete_dataset(const char *dataset_uri, int32_t dataset_id, int is_dir)
 	pthread_mutex_unlock(&lock_network);
 
 	slog_debug(" result=%s, msg_length=%d", (const char *)result, msg_length);
-	if (!strncmp((const char *)result, MSG_NODELETE_OP, strlen(MSG_NODELETE_OP)))
+	if (!strncmp((const char *)result, "$ERRIMSS_NO_KEY_AVAIL$", 22))
+	{
+		slog_debug("Dataset %s not found on metadata server during delete.", dataset_uri);
+		ret = -ENOENT;
+	}
+	else if (!strncmp((const char *)result, MSG_NODELETE_OP, strlen(MSG_NODELETE_OP)))
 	{ // delete has not been delete on the remote metadata server.
 		// free the message received from the metadata server.
-		// free(result);
-		// pthread_mutex_unlock(&lock_network);
-		// return 1;
 		slog_debug("Keeping file.");
 		ret = 1;
 	}
@@ -4682,8 +4795,6 @@ int32_t rename_dataset_metadata(char *old_dataset_uri, char *new_dataset_uri)
 }
 
 // Send a query to the metadata server to tell it a client is opening a local dataset.
-static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **dataset_info_, int opened, bool force_refresh);
-
 int32_t open_local_dataset(const char *dataset_uri, int opened)
 {
 	int ret = 0;
@@ -4747,12 +4858,19 @@ int32_t open_local_dataset(const char *dataset_uri, int opened)
 		pthread_mutex_unlock(&lock_network);
 		slog_debug("[open_local_dataset] dataset opened = %s", dataset_uri);
 		free(result);
-		if (TO_RECORD_INTERVALS)
+		if (TO_RECORD_INTERVALS || curr_imss.info.session_plcy == LOCAL_)
 		{
 			// Refresh cluster topology, endpoints, intervals, and TopologyViews when reopening a locally cached file.
-			get_malleability_changes(dataset_uri, NULL);
+			if (TO_RECORD_INTERVALS)
+			{
+				get_malleability_changes(dataset_uri, NULL);
+			}
 			dataset_info *refreshed_ds = NULL;
 			int32_t refresh_ret = stat_dataset_with_refresh(dataset_uri, &refreshed_ds, 0, true);
+			if (refresh_ret == -2)
+			{
+				return 0;
+			}
 			if (refresh_ret == -3 && refreshed_ds != NULL)
 			{
 				int32_t assoc_idx = imss_check((char *)dataset_uri);
@@ -4819,7 +4937,7 @@ int paths_equal(const char *a, const char *b)
  * @param force_refresh True to bypass the local cache and refresh intervals/views from the metadata server.
  * @return 1 if found in cache (or refreshed in cache), -3 if retrieved from metadata server, -2 if not found, or -1 on error.
  */
-static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **dataset_info_, int opened, bool force_refresh)
+int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **dataset_info_, int opened, bool force_refresh)
 {
 	int ret = 0;
 	ucp_ep_h ep;
@@ -4896,6 +5014,10 @@ static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info *
 	{
 		pthread_mutex_unlock(&lock_network);
 		slog_warn("[IMSS] dataset does not exist, req=%s", formated_uri);
+		if (found_in_cache == 1)
+		{
+			release_dataset(dataset_uri);
+		}
 		*dataset_info_ = NULL;
 		free(data);
 		return -2;
@@ -4904,25 +5026,50 @@ static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info *
 	{
 		dataset_info *fresh_dataset = (dataset_info *)data;
 		ClearIntervalsStructure(dataset_info_aux);
+		dataset_info_aux->type = fresh_dataset->type;
+		strncpy(dataset_info_aux->policy, fresh_dataset->policy, MAX_POLICY_LEN - 1);
+		dataset_info_aux->policy[MAX_POLICY_LEN - 1] = '\0';
+		strncpy(dataset_info_aux->original_name, fresh_dataset->original_name, URI_ - 1);
+		dataset_info_aux->original_name[URI_ - 1] = '\0';
+		strncpy(dataset_info_aux->first_parent_dir, fresh_dataset->first_parent_dir, URI_ - 1);
+		dataset_info_aux->first_parent_dir[URI_ - 1] = '\0';
+		dataset_info_aux->session_plcy = fresh_dataset->session_plcy;
+		dataset_info_aux->num_data_elem = fresh_dataset->num_data_elem;
+		dataset_info_aux->data_entity_size = fresh_dataset->data_entity_size;
+		dataset_info_aux->repl_factor = fresh_dataset->repl_factor;
+		dataset_info_aux->repl_type = fresh_dataset->repl_type;
+		dataset_info_aux->size = fresh_dataset->size;
+		dataset_info_aux->n_servers = fresh_dataset->n_servers;
+		dataset_info_aux->owner_server_id = fresh_dataset->owner_server_id;
+		strncpy(dataset_info_aux->link, fresh_dataset->link, sizeof(dataset_info_aux->link) - 1);
+		dataset_info_aux->link[sizeof(dataset_info_aux->link) - 1] = '\0';
+		dataset_info_aux->is_link = fresh_dataset->is_link;
+		dataset_info_aux->n_open = fresh_dataset->n_open;
+		strncpy(dataset_info_aux->status, fresh_dataset->status, sizeof(dataset_info_aux->status) - 1);
+		dataset_info_aux->status[sizeof(dataset_info_aux->status) - 1] = '\0';
+		dataset_info_aux->n_servers_when_created = fresh_dataset->n_servers_when_created;
+		dataset_info_aux->initial_stat = fresh_dataset->initial_stat;
+		dataset_info_aux->has_initial_stat = fresh_dataset->has_initial_stat;
 		dataset_info_aux->intervals = fresh_dataset->intervals;
 		dataset_info_aux->num_intervals = fresh_dataset->num_intervals;
 		dataset_info_aux->capacity = fresh_dataset->capacity;
 		dataset_info_aux->first_block_id = fresh_dataset->first_block_id;
 		dataset_info_aux->last_block_id = fresh_dataset->last_block_id;
-		dataset_info_aux->n_servers = fresh_dataset->n_servers;
-		dataset_info_aux->owner_server_id = fresh_dataset->owner_server_id;
 		fresh_dataset->intervals = NULL;
 		fresh_dataset->num_intervals = 0;
 		fresh_dataset->capacity = 0;
 		free(fresh_dataset);
 		pthread_mutex_unlock(&lock_network);
-		int32_t imss_idx = imss_check((char *)dataset_uri);
-		if (imss_idx >= 0 && imssd != NULL && imss_idx < (int32_t)imssd->len)
+		if (TO_RECORD_INTERVALS)
 		{
-			sync_topology_views_from_metadata(&g_array_index(imssd, imss, imss_idx));
+			int32_t imss_idx = imss_check((char *)dataset_uri);
+			if (imss_idx >= 0 && imssd != NULL && imss_idx < (int32_t)imssd->len)
+			{
+				sync_topology_views_from_metadata(&g_array_index(imssd, imss, imss_idx));
+			}
 		}
 		*dataset_info_ = dataset_info_aux;
-		slog_debug("Refreshed cached dataset %s from metadata server (num_intervals=%d)", dataset_info_aux->uri_, dataset_info_aux->num_intervals);
+		slog_debug("Refreshed cached dataset %s from metadata server (num_intervals=%d, owner_server_id=%d)", dataset_info_aux->uri_, dataset_info_aux->num_intervals, dataset_info_aux->owner_server_id);
 		return 1;
 	}
 	pthread_mutex_unlock(&lock_network);
@@ -4956,7 +5103,43 @@ static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info *
  */
 int32_t stat_dataset(const char *dataset_uri, dataset_info **dataset_info_, int opened)
 {
-	return stat_dataset_with_refresh(dataset_uri, dataset_info_, opened, (opened == 1 && TO_RECORD_INTERVALS));
+	bool force_refresh = (opened == 1) && (TO_RECORD_INTERVALS || curr_imss.info.session_plcy == LOCAL_);
+	return stat_dataset_with_refresh(dataset_uri, dataset_info_, opened, force_refresh);
+}
+
+int32_t get_dataset_initial_stat(const char *dataset_uri, struct stat *out_stat)
+{
+	if (dataset_uri == NULL || out_stat == NULL)
+	{
+		slog_error("HERCULES_ERR_GET_DATASET_INITIAL_STAT_INVALID_ARGS: dataset_uri=%p, out_stat=%p", (const void *)dataset_uri, (const void *)out_stat);
+		fprintf(stderr, "HERCULES_ERR_GET_DATASET_INITIAL_STAT_INVALID_ARGS: dataset_uri=%p, out_stat=%p\n", (const void *)dataset_uri, (const void *)out_stat);
+		return -1;
+	}
+	dataset_info *ds = NULL;
+	int32_t ret = stat_dataset_with_refresh(dataset_uri, &ds, 0, true);
+	if ((ret != 1 && ret != -3) || ds == NULL)
+	{
+		slog_error("HERCULES_ERR_GET_DATASET_INITIAL_STAT_NOT_FOUND: failed to refresh metadata for %s (ret=%d)", dataset_uri, ret);
+		fprintf(stderr, "HERCULES_ERR_GET_DATASET_INITIAL_STAT_NOT_FOUND: failed to refresh metadata for %s (ret=%d)\n", dataset_uri, ret);
+		return -1;
+	}
+	int32_t res = -1;
+	if (ds->has_initial_stat)
+	{
+		*out_stat = ds->initial_stat;
+		res = 0;
+	}
+	if (ret == -3)
+	{
+		ClearIntervalsStructure(ds);
+		free(ds);
+	}
+	if (res < 0)
+	{
+		slog_error("HERCULES_ERR_GET_DATASET_INITIAL_STAT_MISSING: initial_stat not available for %s", dataset_uri);
+		fprintf(stderr, "HERCULES_ERR_GET_DATASET_INITIAL_STAT_MISSING: initial_stat not available for %s\n", dataset_uri);
+	}
+	return res;
 }
 
 /*
@@ -5392,30 +5575,35 @@ int32_t delete_dataset_srv_worker(const char *dataset_uri, int32_t dataset_id, i
 		get_malleability_changes(dataset_uri, NULL);
 	}
 
-	int32_t n_server;
 	// Server containing the corresponding data to be retrieved.
-	if ((n_server = get_data_location((char *)dataset_uri, dataset_id, data_id, GET, NULL, NULL)) == -1)
-		return -1;
+	int32_t n_server = get_data_location((char *)dataset_uri, dataset_id, data_id, GET, NULL, NULL);
+	int32_t start_srv = 0;
+	int32_t end_srv = 0;
 
-	// Servers that the data block is going to be requested to.
-	int32_t repl_servers[curr_dataset->repl_factor];
-	int32_t curr_imss_storages = curr_imss.info.num_storages;
-
-	// Retrieve the corresponding connections to the previous servers.
-	for (int32_t i = 0; i < curr_dataset->repl_factor; i++)
+	if (n_server == -1)
 	{
-		// Server storing the current data block.
-		uint32_t n_server_ = (n_server + i * (curr_imss_storages / curr_dataset->repl_factor)) % curr_imss_storages;
-		repl_servers[i] = n_server_;
-
-		// Check if the current connection is the local one (if there is).
-		if (repl_servers[i] == curr_dataset->local_conn)
+		// Non cached dataset (e.g., from close_dataset). Broadcast across all HERCULES storages.
+		int32_t imss_idx = imss_check((char *)dataset_uri);
+		if (imss_idx < 0 || imssd == NULL || imss_idx >= (int32_t)imssd->len)
 		{
-			// Move the local connection to the first one to be requested.
-			int32_t aux_conn = repl_servers[0];
-			repl_servers[0] = repl_servers[i];
-			repl_servers[i] = aux_conn;
+			slog_error("HERCULES_ERR_DELETE_DATASET_INVALID_IMSS: failed to resolve IMSS for %s (idx=%d)", dataset_uri, imss_idx);
+			fprintf(stderr, "HERCULES_ERR_DELETE_DATASET_INVALID_IMSS: failed to resolve IMSS for %s (idx=%d)\n", dataset_uri, imss_idx);
+			return -1;
 		}
+		curr_imss = g_array_index(imssd, imss, imss_idx);
+		start_srv = 0;
+		end_srv = curr_imss.info.num_storages;
+	}
+	else if (curr_dataset != NULL && curr_dataset->session_plcy == LOCAL_ && curr_dataset->repl_factor == 1 && n_server >= 0 && n_server < (int32_t)curr_imss.info.num_storages)
+	{
+		// Under LOCAL policy without replication, blocks live only on the dataset owner server.
+		start_srv = n_server;
+		end_srv = n_server + 1;
+	}
+	else
+	{
+		start_srv = 0;
+		end_srv = curr_imss.info.num_storages;
 	}
 
 	pthread_mutex_lock(&lock_network);
@@ -5424,20 +5612,23 @@ int32_t delete_dataset_srv_worker(const char *dataset_uri, int32_t dataset_id, i
 	// Request the concerned block to the involved servers.
 	// TOCHECK: we update this to send the request to all data servers
 	// to delete all the blocks related to this dataset_uri.
-	for (int32_t i = 0; i < curr_imss.info.num_storages; i++)
-	// for (int32_t i = 0; i < curr_dataset->repl_factor; i++)
+	for (int32_t i = start_srv; i < end_srv; i++)
 	{
-		ucp_ep_h ep = curr_imss.conns.eps[i]; // curr_imss.conns.eps[repl_servers[i]];
+		if (curr_imss.conns.eps == NULL || curr_imss.conns.eps[i] == NULL)
+		{
+			continue;
+		}
+		ucp_ep_h ep = curr_imss.conns.eps[i];
+		const char *srv_ip = (curr_imss.info.ips != NULL && curr_imss.info.ips[i] != NULL) ? curr_imss.info.ips[i] : "unknown";
 
 		// Key related to the requested data element.
 		sprintf(key_, "GET 4 0 %s", dataset_uri);
-		// fprintf(stderr, "Request - %s\n", key_);
-		// printf("BLOCK %d ASKED TO %d SERVER with key: %s (%d)", data_id, repl_servers[i], key, key_length);
-		slog_debug("Request to data %d (%s) - %s", i, curr_imss.info.ips[i], key_);
+		slog_debug("Request to data %d (%s) - %s", i, srv_ip, key_);
 		if (send_req(ucp_worker_data, ep, local_addr_data, local_addr_len_data, key_) == 0)
 		{
 			pthread_mutex_unlock(&lock_network);
 			perror("HERCULES_ERR_DELETE_DATASET_SENDADDR");
+			slog_error("HERCULES_ERR_DELETE_DATASET_SENDADDR");
 			return -1;
 		}
 
@@ -5451,7 +5642,14 @@ int32_t delete_dataset_srv_worker(const char *dataset_uri, int32_t dataset_id, i
 			return -1;
 		}
 
-		void *result = (void *)malloc(msg_length);
+		void *result = calloc(1, msg_length + 1);
+		if (result == NULL)
+		{
+			pthread_mutex_unlock(&lock_network);
+			perror("HERCULES_ERR_DELETE_DATASET_MALLOC");
+			slog_error("HERCULES_ERR_DELETE_DATASET_MALLOC");
+			return -1;
+		}
 		msg_length = recv_data(ucp_worker_data, ep, result, msg_length, local_data_uid, 0);
 		if (msg_length == 0)
 		{
@@ -5461,7 +5659,7 @@ int32_t delete_dataset_srv_worker(const char *dataset_uri, int32_t dataset_id, i
 			free(result);
 			return -1;
 		}
-		slog_debug("result=%s", result);
+		slog_debug("result=%s", (const char *)result);
 		if (!strncmp((const char *)result, MSG_ERROR_OP, strlen(MSG_ERROR_OP)))
 		{ // error case.
 			// perror("HERCULES_ERR_DELETE_DATASET_RESULT");
@@ -8776,9 +8974,9 @@ char get_type(const char *uri)
 
 	// Discover the metadata server that handles the entity.
 	// uint32_t m_srv = discover_stat_srv(uri);
-	uint32_t m_srv = find_server(n_stat_servers, 0, first_parent_dir, GET, TYPE_METADATA_SERVER, curr_imss.info.session_plcy);
+	int32_t m_srv = find_server(n_stat_servers, 0, first_parent_dir, GET, TYPE_METADATA_SERVER, curr_imss.info.session_plcy);
 
-	if (m_srv < 0)
+	if (m_srv < 0 || (uint32_t)m_srv >= n_stat_servers || stat_eps == NULL || stat_eps[m_srv] == NULL)
 	{
 		perror("HERCULES_ERR_GET_TYPE_INVALID_SRV");
 		slog_error("HERCULES_ERR_GET_TYPE_INVALID_SRV");
@@ -8815,6 +9013,7 @@ char get_type(const char *uri)
 	result = malloc(length);
 	if (result == NULL)
 	{
+		pthread_mutex_unlock(&lock_network);
 		perror("HERCULES_ERR_GET_TYPE_MEMORY_ALLOC");
 		slog_fatal("HERCULES_ERR_GET_TYPE_MEMORY_ALLOC");
 		exit(-1);
@@ -8831,9 +9030,17 @@ char get_type(const char *uri)
 		return TYPE_ERROR;
 	}
 
-	// imss_info *data;
+	pthread_mutex_unlock(&lock_network);
+
 	if (!is_root_path)
 	{ // another dataset.
+		if (length < sizeof(dataset_info))
+		{
+			slog_error("HERCULES_ERR_GET_TYPE_SHORT_RESPONSE: len=%zu", length);
+			fprintf(stderr, "HERCULES_ERR_GET_TYPE_SHORT_RESPONSE: len=%zu\n", length);
+			free(result);
+			return TYPE_ERROR;
+		}
 		// data = (imss_info *)result;
 		dataset_info *dataset = (dataset_info *)result;
 		// ret_data_type = ((dataset_info *)result)->type;
@@ -8841,6 +9048,13 @@ char get_type(const char *uri)
 		// Add the created struture into the underlying IMSSs.
 		// int32_t ret = GInsert(&datasetd_pos, &datasetd_max_size, (char *)&new_dataset, datasetd, free_datasetd);
 		dataset_info *aux_dataset = (dataset_info *)malloc(sizeof(dataset_info));
+		if (aux_dataset == NULL)
+		{
+			perror("HERCULES_ERR_GET_TYPE_DATASET_ALLOC");
+			slog_error("HERCULES_ERR_GET_TYPE_DATASET_ALLOC");
+			free(result);
+			return TYPE_ERROR;
+		}
 
 		memcpy(aux_dataset, dataset, sizeof(dataset_info));
 
@@ -8865,17 +9079,25 @@ char get_type(const char *uri)
 			aux_dataset->capacity = 0;
 		}
 
-		// add_dataset_entry(&datasetd, dataset->uri_, aux_dataset);
-		add_dataset_entry_in_pool(uri, aux_dataset);
-
-		curr_dataset = aux_dataset;
+		// Resolve local client HERCULES struct association before caching dataset metadata.
+		int32_t assoc_idx = imss_check((char *)uri);
+		if (assoc_idx >= 0 && imssd != NULL && assoc_idx < (int32_t)imssd->len)
+		{
+			aux_dataset->imss_d = assoc_idx;
+			aux_dataset->local_conn = g_array_index(imssd, imss, assoc_idx).conns.matching_server;
+			add_dataset_entry_in_pool(uri, aux_dataset);
+			curr_dataset = aux_dataset;
+		}
+		else
+		{
+			ClearIntervalsStructure(aux_dataset);
+			free(aux_dataset);
+		}
 	}
 	else
 	{ // root case (not stored as dataset, but imss_info).
 		ret_data_type = ((imss_info *)result)->type;
 	}
-
-	pthread_mutex_unlock(&lock_network);
 
 	slog_debug("data->type=%c", ret_data_type);
 

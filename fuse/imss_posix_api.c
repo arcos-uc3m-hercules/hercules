@@ -201,6 +201,14 @@ extern "C"
 		// fprintf(stderr, "\033[0;31m The number of active servers is %d \033[0m \n", num_active_storages);
 	}
 
+	/**
+	 * @brief Initializes metadata and data backend connections once per process in a thread-safe manner.
+	 *
+	 * Uses pthread_once(&backend_init_once, connect_backend_internal) to run 
+	 * stat_init() and open_imss() across threads and after fork.
+	 *
+	 * @return 1 if backend connections are initialized (backend_init_status), or 0 on failure.
+	 */
 	int connect_backend(void)
 	{
 		pthread_once(&backend_init_once, connect_backend_internal);
@@ -690,6 +698,26 @@ extern "C"
 		{
 			print_file_type(stats, imss_path);
 			ret = TIMING(open_local_dataset(imss_path, 1), "imss_open,open_local_dataset", int32_t, 0);
+			if (ret <= 0)
+			{
+				slog_warn("[FUSE][imss_open] open_local_dataset failed or dataset missing for %s (ret=%d), evicting stale local cache", imss_path, ret);
+				release_dataset(imss_path);
+				g_prefetch_cache_v2.invalidate(imss_path);
+				HierarchicalMapErase(hierarchical_map, imss_path);
+				return -ENOENT;
+			}
+			if (!strcmp(POLICY, "LOCAL"))
+			{
+				// invalidates prefetch cache.
+				g_prefetch_cache_v2.invalidate(imss_path);
+				if (imss_refresh(imss_path) < 0)
+				{
+					slog_warn("[FUSE][imss_open] imss_refresh failed for LOCAL dataset %s, evicting stale local cache", imss_path);
+					release_dataset(imss_path);
+					HierarchicalMapErase(hierarchical_map, imss_path);
+					return -ENOENT;
+				}
+			}
 			file_desc = fd;
 			slog_debug("[FUSE]open_local_dataset, ret=%d, file_desc=%d, nlink=%lu", ret, file_desc, stats.st_nlink);
 		}
@@ -732,15 +760,30 @@ extern "C"
 			}
 
 			char *data = (char *)malloc(sizeof(struct stat) + 1);
+			if (data == NULL)
+			{
+				slog_error("HERCULES_ERR_IMSS_OPEN_MEMORY_ALLOC: %s", imss_path);
+				fprintf(stderr, "HERCULES_ERR_IMSS_OPEN_MEMORY_ALLOC: %s\n", imss_path);
+				return -ENOMEM;
+			}
 			ret = TIMING(get_ndata((char *)imss_path, file_desc, 0, data, 0, 0, SYNC, NULL, INITIAL_RECURSION), "imss_open,get_ndata", int, 0);
 			if (ret < 0)
 			{
-				free(data);
-				char err_msg[MAX_ERR_MSG_LEN] = {0};
-				sprintf(err_msg, "ERR_HERCULES_IMSS_OPEN_GET_DATA: %s, ret=%d", imss_path, ret);
-				perror(err_msg);
-				slog_error("%s", err_msg);
-				return -ENOENT;
+				if (errno == ENOENT && get_dataset_initial_stat(imss_path, &stats) == 0)
+				{
+					memcpy(data, &stats, sizeof(struct stat));
+					ret = (int)sizeof(struct stat);
+					slog_debug("[imss_open] Block 0 not yet visible for %s; using initial_stat from metadata server (ino=%lu)", imss_path, stats.st_ino);
+				}
+				else
+				{
+					free(data);
+					char err_msg[MAX_ERR_MSG_LEN] = {0};
+					sprintf(err_msg, "ERR_HERCULES_IMSS_OPEN_GET_DATA: %s, ret=%d", imss_path, ret);
+					perror(err_msg);
+					slog_error("%s", err_msg);
+					return -ENOENT;
+				}
 			}
 			data[ret] = {'\0'};
 
@@ -2924,9 +2967,30 @@ extern "C"
 			get_malleability_changes(rpath, NULL);
 		}
 
+		clock_gettime(CLOCK_REALTIME, &spec);
+
+		memset(&ds_stat, 0, sizeof(struct stat));
+
+		// Populate initial stat metadata before registering dataset_info so concurrent opens avoid missing block 0.
+		ds_stat.st_size = 0;
+		ds_stat.st_nlink = 1;
+		ds_stat.st_atime = spec.tv_sec;
+		ds_stat.st_mtime = spec.tv_sec;
+		ds_stat.st_ctime = spec.tv_sec;
+		ds_stat.st_uid = getuid();
+		ds_stat.st_gid = getgid();
+		ds_stat.st_blocks = 0;
+		ds_stat.st_blksize = IMSS_DATA_BSIZE;
+		ds_stat.st_ino = 0;
+		ds_stat.st_dev = 0;
+
+		if (!S_ISDIR(mode))
+			mode |= S_IFREG;
+		ds_stat.st_mode = mode;
+
 		// Assing file handler and create dataset.
 		int res = 0;
-		res = create_dataset((char *)rpath, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, NO_LINK, opened, file_type);
+		res = create_dataset((char *)rpath, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, NO_LINK, opened, file_type, &ds_stat);
 		slog_debug("create_dataset((char*)rpath:%s, POLICY:%s,  N_BLKS:%ld, IMSS_BLKSIZE:%d, REPL_FACTOR:%ld, REPL_TYPE:%ld, N_SERVERS:%d, FILE_TYPE=%c), res:%d", (char *)rpath, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, file_type, res);
 		if (res < 0)
 		{
@@ -2937,31 +3001,18 @@ extern "C"
 		{
 			*fh = res;
 		}
-		clock_gettime(CLOCK_REALTIME, &spec);
-
-		memset(&ds_stat, 0, sizeof(struct stat));
-
-		// Create initial block
-		ds_stat.st_size = 0;
-		ds_stat.st_nlink = 1;
-		ds_stat.st_atime = spec.tv_sec;
-		ds_stat.st_mtime = spec.tv_sec;
-		ds_stat.st_ctime = spec.tv_sec;
-		ds_stat.st_uid = getuid();
-		ds_stat.st_gid = getgid();
-		ds_stat.st_blocks = 0;
-		ds_stat.st_blksize = IMSS_DATA_BSIZE;
 		ds_stat.st_ino = res;
-		ds_stat.st_dev = 0;
-
-		if (!S_ISDIR(mode))
-			mode |= S_IFREG;
-		ds_stat.st_mode = mode;
 		print_file_type(ds_stat, path);
 
 		// Write initial block
 		size_t stats_size = sizeof(struct stat);
 		char *buff = (char *)malloc(stats_size + 1);
+		if (buff == NULL)
+		{
+			slog_error("HERCULES_ERR_IMSS_CREATE_MALLOC_STAT: %s", rpath);
+			fprintf(stderr, "HERCULES_ERR_IMSS_CREATE_MALLOC_STAT: %s\n", rpath);
+			return -ENOMEM;
+		}
 		memcpy(buff, &ds_stat, stats_size);
 		buff[stats_size] = {'\0'};
 		// pthread_mutex_lock(&lock); // lock.
@@ -2971,6 +3022,7 @@ extern "C"
 		// pthread_mutex_unlock(&lock); // unlock.
 		if (ret < 0)
 		{
+			free(buff);
 			slog_error("HERCULES_ERR_IMSS_CREATE_SET_DATA_0");
 			fprintf(stderr, "HERCULES_ERR_IMSS_CREATE_SET_DATA_0\n");
 			return ret;
@@ -3057,6 +3109,23 @@ extern "C"
 		int ret = 0;
 		int file_desc = 0;
 
+		// Fetch or refresh metadata (including owner_server_id under LOCAL) without incrementing n_open so unlink_dataset resolves the owner server even if never opened locally.
+		int cache_ret = ensure_dataset_cached_for_unlink(imss_path);
+		if (cache_ret == -ENOENT)
+		{
+			// clean local structures.
+			HierarchicalMapErase(hierarchical_map, imss_path);
+			g_prefetch_cache_v2.invalidate(imss_path);
+			release_dataset(imss_path);
+			return -ENOENT;
+		}
+		if (cache_ret < 0)
+		{
+			slog_error("HERCULES_ERR_UNLINK_CACHE_DATASET: failed for %s (ret=%d)", imss_path, cache_ret);
+			fprintf(stderr, "HERCULES_ERR_UNLINK_CACHE_DATASET: failed for %s (ret=%d)\n", imss_path, cache_ret);
+			return -1;
+		}
+
 		// to erase metadata in the backend.
 		ret = delete_dataset(imss_path, file_desc, 0);
 		if (ret == 0)
@@ -3097,6 +3166,14 @@ extern "C"
 			}
 
 			ret = 3;
+			break;
+		}
+		case -ENOENT: // dataset was concurrently deleted on the metadata backend.
+		{
+			HierarchicalMapErase(hierarchical_map, imss_path);
+			g_prefetch_cache_v2.invalidate(imss_path);
+			release_dataset(imss_path);
+			ret = -ENOENT;
 			break;
 		}
 		default: // error deleting the dataset.
@@ -3234,7 +3311,7 @@ extern "C"
 				// }
 				pthread_mutex_unlock(&lock_file);
 			}
-			res = create_dataset((char *)rpath2, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, new_path_1, 3, TYPE_REGULAR_FILE); // TODO: CHECK file type.
+			res = create_dataset((char *)rpath2, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, new_path_1, 3, TYPE_REGULAR_FILE, NULL); // TODO: CHECK file type.
 
 			break;
 		}
@@ -3242,7 +3319,7 @@ extern "C"
 			slog_debug("[FUSE]Entering case 1 ");
 			// rpath1 = new_path_1;
 			get_iuri(new_path_2, rpath2);
-			res = create_dataset((char *)rpath2, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, new_path_1, 3, TYPE_REGULAR_FILE); // TODO: CHECK file type
+			res = create_dataset((char *)rpath2, POLICY, N_BLKS, IMSS_BLKSIZE, REPL_FACTOR, REPL_TYPE, N_SERVERS, new_path_1, 3, TYPE_REGULAR_FILE, NULL); // TODO: CHECK file type
 			break;
 		default:
 			break;

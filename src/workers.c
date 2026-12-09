@@ -8630,31 +8630,32 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 			else
 			{
 				dataset = (dataset_info *)address_;
+				pthread_mutex_lock(&memory_protect);
 				if (!strncmp(dataset->status, STATUS_DIRTY, strlen(STATUS_DIRTY)))
-				{ // dataset is dirty. We will delete from the garbage collector vector.
-					slog_debug("Dirty dataset found %s on OPEN operation, recovering from the garbage collector.", key.c_str());
-					// int ret = map->garbage_collector_pop(key);
-					int ret = hierarchical_map->HierarchicalMapPopFromGarbageCollector(key);
+				{
+					pthread_mutex_unlock(&memory_protect);
+					slog_debug("Dirty dataset found %s on OPEN operation; rejecting open.", key.c_str());
+					if (send_dynamic_stream(arguments->ucp_worker, arguments->server_ep, err_code, STRING, arguments->worker_uid) < 0)
+					{
+						perror("HERCULES_ERR_STAT_OPEN_OP_SEND_STREAM");
+						slog_error("HERCULES_ERR_STAT_OPEN_OP_SEND_STREAM");
+						return -1;
+					}
+				}
+				else
+				{
+					slog_debug("Before dataset->n_open=%d", dataset->n_open);
+					dataset->n_open += 1;
+					slog_debug("After dataset->n_open=%d, status=%s", dataset->n_open, dataset->status);
+					pthread_mutex_unlock(&memory_protect);
+					response_msg = MSG_OPEN_OP;
+					ret = SendConfirmationMessage(arguments, response_msg);
 					if (ret == 0)
 					{
-						slog_debug("%s has not been found on the garbage collector map, but it found as dirty.", key.c_str());
+						perror("HERCULES_ERR_PUBLISH_DELETEMSG");
+						slog_error("HERCULES_ERR_PUBLISH_DELETEMSG");
+						return -1;
 					}
-					ClearIntervalsStructure(dataset);
-					strncpy(dataset->status, STATUS_ATACH, strlen(STATUS_ATACH) + 1);
-				}
-
-				slog_debug("Before dataset->n_open=%d", dataset->n_open);
-				pthread_mutex_lock(&memory_protect);
-				dataset->n_open += 1;
-				slog_debug("After dataset->n_open=%d, status=%s", dataset->n_open, dataset->status);
-				pthread_mutex_unlock(&memory_protect);
-				response_msg = MSG_OPEN_OP;
-				ret = SendConfirmationMessage(arguments, response_msg);
-				if (ret == 0)
-				{
-					perror("HERCULES_ERR_PUBLISH_DELETEMSG");
-					slog_error("HERCULES_ERR_PUBLISH_DELETEMSG");
-					return -1;
 				}
 			}
 		}
@@ -8672,13 +8673,12 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 		size_t msg_length = 0;
 		void *data_ref = NULL;
 		char response[512] = {"\0"};
-		sprintf(response, "%s %lu", MSG_OK_OP, next_inode.fetch_add(1, std::memory_order_relaxed));
-		SendConfirmationMessage(arguments, response);
 		switch (operation_type)
 		{
 		case PERFORMANCE_OP:
 		{
 			get_performance_metrics((void *)arguments);
+			SendConfirmationMessage(arguments, MSG_OK_OP);
 		}
 		break;
 		default:
@@ -8701,6 +8701,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 					perror("HERCULES_ERR_METADATA_WORKER_GET_RECV_DATA_LENGTH_SET_OP");
 					slog_error("HERCULES_ERR_METADATA_WORKER_GET_RECV_DATA_LENGTH_SET_OP");
 					pthread_mutex_unlock(&memory_protect);
+					lck.unlock();
+					SendConfirmationMessage(arguments, MSG_ERROR_OP);
 					return -1;
 				}
 				// Receive the block into the buffer.
@@ -8720,12 +8722,36 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 					perror(err_msg);
 					slog_error("%s", err_msg);
 					pthread_mutex_unlock(&memory_protect);
+					lck.unlock();
+					SendConfirmationMessage(arguments, MSG_ERROR_OP);
 					return -1;
 				}
 				int32_t insert_successful = -1;
 				if (operation == IMSS_INFO)
 				{ // Hercules instance case.
 					ret = TIMING(recv_dynamic_stream(arguments->ucp_worker, arguments->server_ep, buffer, IMSS_INFO, arguments->worker_uid, length), "recv_dynamic_stream IMSS_INFO", int32_t, arguments->thread_id);
+				}
+				else
+				{
+					ret = TIMING(recv_dynamic_stream(arguments->ucp_worker, arguments->server_ep, buffer, DATASET_INFO, arguments->worker_uid, length), "recv_dynamic_stream DATASET_INFO", int32_t, arguments->thread_id);
+					slog_debug("END Recv dynamic, n_server_when_created=%d", ((dataset_info *)buffer)->n_servers_when_created);
+				}
+
+				if (ret < 0)
+				{
+					perror("HERCULES_ERR_STAT_WORKER_HELPER_RECV_DYNAMIC_STREAM");
+					slog_error("HERCULES_ERR_STAT_WORKER_HELPER_RECV_DYNAMIC_STREAM");
+					free(buffer);
+					pthread_mutex_unlock(&memory_protect);
+					lck.unlock();
+					SendConfirmationMessage(arguments, MSG_ERROR_OP);
+					return -1;
+				}
+
+				uint64_t assigned_inode = next_inode.fetch_add(1, std::memory_order_relaxed);
+				int32_t winner_owner = -1;
+				if (operation == IMSS_INFO)
+				{
 					// save the pointer to the hercules instance to be access on malleability.
 					// arguments->hercules_info_struct = (imss_info *)buffer;
 					pthread_mutex_lock(&mutext_malleability);
@@ -8737,8 +8763,12 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 				}
 				else
 				{
-					ret = TIMING(recv_dynamic_stream(arguments->ucp_worker, arguments->server_ep, buffer, DATASET_INFO, arguments->worker_uid, length), "recv_dynamic_stream DATASET_INFO", int32_t, arguments->thread_id);
-					slog_debug("END Recv dynamic, n_server_when_created=%d", ((dataset_info *)buffer)->n_servers_when_created);
+					dataset_info *ds_buf = (dataset_info *)buffer;
+					if (ds_buf->has_initial_stat)
+					{
+						ds_buf->initial_stat.st_ino = assigned_inode;
+					}
+					winner_owner = ds_buf->owner_server_id;
 				}
 
 				// Insert the element in the map.
@@ -8747,29 +8777,36 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 
 				if (insert_successful != 0)
 				{
+					if (operation == IMSS_INFO)
+					{
+						pthread_mutex_lock(&mutext_malleability);
+						curr_global_imss_info = NULL;
+						pthread_mutex_unlock(&mutext_malleability);
+					}
+					else
+					{
+						ClearIntervalsStructure((dataset_info *)buffer);
+					}
 					slog_error("HERCULES_ERR_METADATA_WORKER_MAPPUT_SET_OP");
 					perror("HERCULES_ERR_METADATA_WORKER_MAPPUT_SET_OP");
 					free(buffer);
 					pthread_mutex_unlock(&memory_protect);
+					lck.unlock();
+					SendConfirmationMessage(arguments, MSG_ERROR_OP);
 					return -1;
 				}
 				pthread_mutex_unlock(&memory_protect);
-
-				if (ret < 0)
-				{
-					perror("HERCULES_ERR_STAT_WORKER_HELPER_RECV_DYNAMIC_STREAM");
-					slog_error("HERCULES_ERR_STAT_WORKER_HELPER_RECV_DYNAMIC_STREAM");
-					free(buffer);
-					return -1;
-				}
+				lck.unlock();
 
 				// Update the pointer.
 				// arguments->pt += block_size_recv;
 				slog_debug("Dataset %s has been created.", key.c_str());
 
+				snprintf(response, sizeof(response), "%s %lu %d", MSG_OK_OP, (unsigned long)assigned_inode, winner_owner);
+				SendConfirmationMessage(arguments, response);
+
 				if (operation == IMSS_INFO)
 				{
-					lck.unlock();
 					drain_pending_setserver_registrations(arguments);
 				}
 			}
@@ -8778,20 +8815,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 			{
 				// fprintf(stderr, "%s found", key.c_str());
 				// pthread_mutex_lock(&memory_protect);
-				bool was_dirty = false;
 				dataset = (dataset_info *)address_;
-				if (!strncmp(dataset->status, STATUS_DIRTY, strlen(STATUS_DIRTY)))
-				{ // dataset is dirty. We will delete from the garbage collector.
-					was_dirty = true;
-					slog_debug("Dirty dataset found %s on SET operation, recovering from the garbage collector.", key.c_str());
-					int ret = hierarchical_map->HierarchicalMapPopFromGarbageCollector(key);
-					if (ret == 0)
-					{
-						slog_debug("%s has not been found on the garbage collector map, but it found as dirty.", key.c_str());
-					}
-					ClearIntervalsStructure(dataset);
-					strncpy(dataset->status, STATUS_ATACH, strlen(STATUS_ATACH) + 1);
-				}
+				bool was_dirty = (!strncmp(dataset->status, STATUS_DIRTY, strlen(STATUS_DIRTY)));
 				pthread_mutex_unlock(&memory_protect);
 
 				slog_debug("LOCAL DATASET_UPDATE %ld", block_size_recv);
@@ -8839,6 +8864,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 
 					free(imss_info_);
 					pthread_mutex_unlock(&memory_protect);
+					lck.unlock();
+					SendConfirmationMessage(arguments, MSG_OK_OP);
 				}
 				else
 				{
@@ -8850,6 +8877,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 						slog_error("HERCULES_ERR_METADATA_WORKER_GET_RECV_DATA_LENGTH_UPDATE_DATASET");
 						perror("HERCULES_ERR_METADATA_WORKER_GET_RECV_DATA_LENGTH_UPDATE_DATASET");
 						pthread_mutex_unlock(&lock_network);
+						lck.unlock();
+						SendConfirmationMessage(arguments, MSG_ERROR_OP);
 						return -1;
 					}
 
@@ -8859,6 +8888,8 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 						perror("HERCULES_ERR_STAT_MEMORY_ALLOC");
 						slog_error("HERCULES_ERR_STAT_MEMORY_ALLOC");
 						pthread_mutex_unlock(&lock_network);
+						lck.unlock();
+						SendConfirmationMessage(arguments, MSG_ERROR_OP);
 						return -1;
 					}
 					// Receive the block into the buffer.
@@ -8867,7 +8898,10 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 					{
 						perror("HERCULES_ERR_STAT_SET_OP_RECV_STREAM");
 						slog_error("HERCULES_ERR_STAT_SET_OP_RECV_STREAM");
+						free(buffer);
 						pthread_mutex_unlock(&lock_network);
+						lck.unlock();
+						SendConfirmationMessage(arguments, MSG_ERROR_OP);
 						return -1;
 					}
 
@@ -8901,9 +8935,33 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 						// memcpy(dataset, received_struct, sizeof(dataset_info));
 						// dataset->intervals = (IntervalEntry **)malloc(sizeof(IntervalEntry *) * received_struct->num_intervals);
 						pthread_mutex_lock(&memory_protect);
+						uint64_t assigned_inode = 0;
+						int32_t reply_owner = -1;
 						if (was_dirty)
 						{
-							dataset->owner_server_id = received_struct->owner_server_id;
+							slog_debug("Dirty dataset found %s on SET operation, recovering from the garbage collector.", key.c_str());
+							int gc_ret = hierarchical_map->HierarchicalMapPopFromGarbageCollector(key);
+							if (gc_ret == 0)
+							{
+								slog_debug("%s has not been found on the garbage collector map, but it found as dirty.", key.c_str());
+							}
+							// clean all entries of the dataset because it was dirty.
+							ClearIntervalsStructure(dataset);
+							memcpy(dataset, received_struct, sizeof(dataset_info));
+							dataset->intervals = NULL;
+							dataset->num_intervals = 0;
+							dataset->capacity = 0;
+							strncpy(dataset->status, STATUS_ATACH, strlen(STATUS_ATACH) + 1);
+							assigned_inode = next_inode.fetch_add(1, std::memory_order_relaxed);
+							if (dataset->has_initial_stat)
+							{
+								dataset->initial_stat.st_ino = assigned_inode;
+							}
+							reply_owner = dataset->owner_server_id;
+						}
+						else
+						{
+							reply_owner = dataset->owner_server_id;
 						}
 						PrintIntervals((dataset_info *)dataset);
 
@@ -8920,19 +8978,31 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 
 						// memcpy((dataset_info *)address_, (dataset_info *)buffer, sizeof(dataset_info));
 						// memcpy(dataset->intervals, ((dataset_info *)buffer)->intervals, sizeof(dataset->intervals) * dataset->num_intervals);
+
+						// Free the received buffer.
+						ClearIntervalsStructure(received_struct);
+						// if (received_struct->intervals != NULL)
+						// {
+						// 	for (size_t i = 0; i < received_struct->num_intervals; i++)
+						// 	{
+						// 		free(received_struct->intervals[i]);
+						// 	}
+						// 	free(received_struct->intervals);
+						// }
+						free(received_struct);
+						received_struct = NULL;
+						lck.unlock();
+
+						if (was_dirty)
+						{
+							snprintf(response, sizeof(response), "%s %lu %d", MSG_OK_OP, (unsigned long)assigned_inode, reply_owner);
+						}
+						else
+						{
+							snprintf(response, sizeof(response), "%s 0 %d", MSG_EXIST_OP, reply_owner);
+						}
+						SendConfirmationMessage(arguments, response);
 					}
-					// Free the received buffer.
-					ClearIntervalsStructure(received_struct);
-					// if (received_struct->intervals != NULL)
-					// {
-					// 	for (size_t i = 0; i < received_struct->num_intervals; i++)
-					// 	{
-					// 		free(received_struct->intervals[i]);
-					// 	}
-					// 	free(received_struct->intervals);
-					// }
-					free(received_struct);
-					received_struct = NULL;
 					//  slog_debug("[STAT_WORKER] End Updating existing dataset %s.", key.c_str());
 				}
 

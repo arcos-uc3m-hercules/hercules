@@ -5,6 +5,7 @@
 #include <glib.h>
 #include <mutex>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <ucp/api/ucp.h>
 // to manage logs.
 #include "performance_records.hpp"
@@ -279,6 +280,8 @@ typedef struct
 	int n_open;			// how many process has the file open.
 	char status[128];		// delete the dataset when "dest" is set.
 	int32_t n_servers_when_created; // Number of active servers when this dataset is created.
+	struct stat initial_stat;	// Initial stat metadata stored on creation for race-free concurrent opens.
+	uint8_t has_initial_stat = 0;
 	// GHashTable *intervals = NULL;
 	int num_intervals = 0;
 	int capacity = 0;
@@ -466,7 +469,10 @@ link           - It is a link.
 RETURNS:	> 0 - Number identifying the created dataset among the client's session.
 -1 - In case of error.
 	 */
-	int32_t create_dataset(char *dataset_uri, char *policy, int32_t num_data_elem, int32_t data_elem_size, int32_t repl_factor, int32_t repl_type, int32_t n_servers, char *link, int opened, char file_type);
+	int32_t create_dataset(char *dataset_uri, char *policy, int32_t num_data_elem, int32_t data_elem_size, int32_t repl_factor, int32_t repl_type, int32_t n_servers, char *link, int opened, char file_type, const struct stat *initial_stat);
+
+	// Retrieve initial stat metadata cached on the metadata server for a recently created dataset.
+	int32_t get_dataset_initial_stat(const char *dataset_uri, struct stat *out_stat);
 
 	/* Method creating the required resources in order to READ and WRITE an existing dataset.
 
@@ -486,6 +492,9 @@ RETURNS:	 0 - Release operation took place successfully.
 -1 - In case of error.*/
 	int32_t unlink_dataset(const char *dataset_uri, int32_t dataset_id, int deep);
 	int32_t delete_dataset(const char *dataset_uri, int32_t dataset_id, int is_dir);
+
+	// Ensure dataset metadata is loaded and refreshed in the local pool before unlinking without updaning n_open.
+	int32_t ensure_dataset_cached_for_unlink(const char *dataset_uri);
 
 	int32_t close_dataset(const char *dataset_uri, int fd);
 
@@ -553,6 +562,9 @@ RETURNS:	 0 - Release operation took place successfully.
 	 * server, -2 if the dataset does not exist, or -1 on error.
 	 */
 	int32_t stat_dataset(const char *dataset_uri, dataset_info **dataset_info_, int opened);
+
+	// Retrieve dataset metadata, optionally forcing a remote refresh from the metadata server.
+	int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **dataset_info_, int opened, bool force_refresh);
 
 	////Method retrieving a whole dataset parallelizing the procedure.
 	// unsigned char * get_dataset(char * dataset_uri, uint64_t * buff_length);

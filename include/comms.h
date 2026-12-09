@@ -90,6 +90,7 @@ static char MSG_UPDATE_SERVER_STATE[] = "UPDATESERVERSTATE";
 static char MSG_EMPTY_DIRECTORY[] = "EMPTY_DIRECTORY";
 static const char MSG_ERROR_OP[] = "ERROR";
 static const char MSG_OK_OP[] = "OK";
+static const char MSG_EXIST_OP[] = "EXIST";
 static const char MSG_RELEASE_OP[] = "RELEASE";
 static const char MSG_RELEASE_SERVER_OP[] = "RELEASE_SERVER";
 static const char MSG_RENAME_OP[] = "RENAME";

@@ -4698,6 +4698,14 @@ int remove(const char *name)
 	char *new_path = checkHerculesPath(name);
 	if (new_path != NULL)
 	{
+		if (!connect_backend())
+		{
+			slog_error("HERCULES_ERR_REMOVE_CONNECT_BACKEND: %s", new_path);
+			fprintf(stderr, "HERCULES_ERR_REMOVE_CONNECT_BACKEND: %s\n", new_path);
+			free(new_path);
+			errno = EIO;
+			return -1;
+		}
 		slog_live("[POSIX]. Calling Hercules 'remove', new_path=%s", new_path);
 		char type = get_type(new_path);
 		slog_live("[POSIX] type=%d, new_path=%s", type, new_path);
@@ -4717,6 +4725,11 @@ int remove(const char *name)
 		case TYPE_REGULAR_FILE: // is regular file.
 		{
 			ret = imss_unlink(new_path, NULL);
+			break;
+		}
+		case TYPE_ERROR:
+		{
+			ret = -ENOENT;
 			break;
 		}
 		default:
