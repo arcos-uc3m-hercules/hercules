@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -47,6 +48,7 @@ std::vector<ApplicationProfileEvent> application_profile_events;
 pthread_mutex_t mutex_application_profile = PTHREAD_MUTEX_INITIALIZER;
 std::atomic<bool> application_profile_active{false};
 std::atomic<bool> application_profile_record_active{false};
+static std::atomic<bool> application_profile_dir_initialized{false};
 std::atomic<bool> application_profile_t0_initialized{false};
 std::chrono::steady_clock::time_point application_profile_t0;
 
@@ -2297,6 +2299,71 @@ int resolve_application_profile_path(struct arguments *cfg, uint64_t *out_hash)
 	return 0;
 }
 
+static int ensure_parent_dirs(const char *file_path)
+{
+	if (file_path == NULL || file_path[0] == '\0')
+	{
+		return -1;
+	}
+
+	char tmp[PATH_MAX];
+	int n = snprintf(tmp, sizeof(tmp), "%s", file_path);
+	if (n < 0 || (size_t)n >= sizeof(tmp))
+	{
+		return -1;
+	}
+
+	char *last_slash = strrchr(tmp, '/');
+	if (last_slash == NULL || last_slash == tmp)
+	{
+		return 0;
+	}
+	*last_slash = '\0';
+
+	for (char *p = tmp + 1; *p != '\0'; ++p)
+	{
+		if (*p == '/')
+		{
+			*p = '\0';
+			if (tmp[0] != '\0' && strcmp(tmp, ".") != 0 && strcmp(tmp, "..") != 0)
+			{
+				if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+				{
+					int saved_errno = errno;
+					slog_error("HERCULES_ERR_APP_PROFILE_MKDIR: Failed to create directory '%s' (%s).", tmp, strerror(saved_errno));
+					fprintf(stderr, "HERCULES_ERR_APP_PROFILE_MKDIR: Failed to create directory '%s' (%s).\n", tmp, strerror(saved_errno));
+					*p = '/';
+					return -1;
+				}
+			}
+			*p = '/';
+		}
+	}
+
+	if (tmp[0] != '\0' && strcmp(tmp, ".") != 0 && strcmp(tmp, "..") != 0)
+	{
+		if (mkdir(tmp, 0755) != 0)
+		{
+			if (errno != EEXIST)
+			{
+				int saved_errno = errno;
+				slog_error("HERCULES_ERR_APP_PROFILE_MKDIR: Failed to create directory '%s' (%s).", tmp, strerror(saved_errno));
+				fprintf(stderr, "HERCULES_ERR_APP_PROFILE_MKDIR: Failed to create directory '%s' (%s).\n", tmp, strerror(saved_errno));
+				return -1;
+			}
+			struct stat st;
+			if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+			{
+				slog_error("HERCULES_ERR_APP_PROFILE_MKDIR: Profile directory path '%s' exists and is not a directory.", tmp);
+				fprintf(stderr, "HERCULES_ERR_APP_PROFILE_MKDIR: Profile directory path '%s' exists and is not a directory.\n", tmp);
+				return -1;
+			}
+		}
+	}
+
+	return 0;
+}
+
 int init_application_profile_recording(const struct arguments *cfg)
 {
 	if (cfg == NULL || cfg->application_profile_path[0] == '\0')
@@ -2308,6 +2375,13 @@ int init_application_profile_recording(const struct arguments *cfg)
 
 	char sig_buf[1024];
 	uint64_t hash = compute_application_profile_hash(cfg, sig_buf, sizeof(sig_buf));
+
+	application_profile_dir_initialized.store(false, std::memory_order_release);
+	if (ensure_parent_dirs(cfg->application_profile_path) != 0)
+	{
+		return -1;
+	}
+	application_profile_dir_initialized.store(true, std::memory_order_release);
 
 	FILE *fp = fopen(cfg->application_profile_path, "w");
 	if (fp == NULL)
@@ -2335,6 +2409,15 @@ int record_application_profile_event(const char *path, double elapsed_sec, int32
 		slog_warn("HERCULES_WARN_APP_PROFILE_RECORD_ARGS: Invalid record parameters (elapsed=%.2f, servers=%" PRId32 ").", elapsed_sec, active_servers);
 		fprintf(stderr, "WARNING: Invalid application profile record parameters (elapsed=%.2f, servers=%" PRId32 ").\n", elapsed_sec, active_servers);
 		return -1;
+	}
+
+	if (!application_profile_dir_initialized.load(std::memory_order_acquire))
+	{
+		if (ensure_parent_dirs(path) != 0)
+		{
+			return -1;
+		}
+		application_profile_dir_initialized.store(true, std::memory_order_release);
 	}
 
 	FILE *fp = fopen(path, "a");
