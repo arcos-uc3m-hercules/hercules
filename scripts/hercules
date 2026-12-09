@@ -1,6 +1,6 @@
 #!/bin/bash
 ## Hercules ad hoc file system deployment script.
-## Last modification: 03/12/2026
+## Last modification: 04/12/2026
 ## Genaro Sanchez-Gallegos
 ## Javier Garcia-Blas
 ## Jesus Carretero
@@ -181,7 +181,7 @@ WakeUpServers() {
                 ( rm -f "${START_FILE}" )
                 if [[ "${VERBOSE}" -eq "1" ]]; then
                     echo "[ + ] Starting data server $REAL_ID in $node..."
-                    echo "Running cd ${HERCULES_BASH_PATH} && HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${COMMAND}"
+                    echo "Running cd ${HERCULES_BASH_PATH} && ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${COMMAND}"
                 fi
                 ( cd ${HERCULES_BASH_PATH} && ( HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} HERCULES_SERVER_LAUNCH_NS=${LAUNCH_NS} ${COMMAND} || echo "STATUS = ERROR_LAUNCH_FAILED" > "${START_FILE}" ) ) &
             else
@@ -191,9 +191,9 @@ WakeUpServers() {
                 ( ssh ${node} "mkdir -p ${HERCULES_TEMPORAL_PATH} && echo ${INIT_HERCULES_NUM_DATA} > ${HERCULES_TEMPORAL_PATH}/hercules_num_act_nodes && ${RM}" )
                 if [[ "${VERBOSE}" -eq "1" ]]; then
                     echo "[ + ] Starting data server $REAL_ID in $node..."
-                    echo "Running ssh ${node} cd ${HERCULES_BASH_PATH} && HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${COMMAND}"
+                    echo "Running ssh ${node} cd ${HERCULES_BASH_PATH} && ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${COMMAND}"
                 fi
-                ( ssh ${node} "cd ${HERCULES_BASH_PATH} && ( HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}' HERCULES_SERVER_LAUNCH_NS='${LAUNCH_NS}' ${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE} )" ) &
+                ( ssh ${node} "cd ${HERCULES_BASH_PATH} && ( ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}' HERCULES_SERVER_LAUNCH_NS='${LAUNCH_NS}' ${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE} )" ) &
             fi
         else
             ## Deletes the file that we use to make sure that the server has started.
@@ -338,6 +338,116 @@ KillAllChildProcesses() {
     echo "[!] All child processes terminated."
     
     exit "$cleanup_status"
+}
+
+# Under POLICY = LOCAL, ignore user-defined NUM_DATA_SERVERS and deploy 1 data server per client node with ATTACHED = 1.
+ConfigureLocalPolicyDeployment() {
+    LOCAL_NUM_DATA=""
+    local missing_local_host=""
+    if [[ "${SLURM}" -eq "1" ]]; then
+        # Slurm avaiable.
+        if [ -n "${HERCULES_MPI_HOSTFILE_NAME}" ]; then
+            if [ ! -f "${HERCULES_MPI_HOSTFILE_NAME}" ]; then
+                echo "[Error] Client hostfile ${HERCULES_MPI_HOSTFILE_NAME} does not exist." >&2
+                exit 1
+            fi
+            # Counts the entries in the hostfile.
+            LOCAL_NUM_DATA=$(grep -cve '^[[:space:]]*$' -e '^[[:space:]]*#' "${HERCULES_MPI_HOSTFILE_NAME}" || true)
+            if ! [[ "${LOCAL_NUM_DATA}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "[Error] Client hostfile ${HERCULES_MPI_HOSTFILE_NAME} does not contain any valid client nodes for POLICY = LOCAL." >&2
+                exit 1
+            fi
+        else
+            # Validates it is a valid number.
+            if ! [[ "${NUM_NODES_FOR_CLIENTS}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "[Error] Invalid NUM_NODES_FOR_CLIENTS '${NUM_NODES_FOR_CLIENTS}' for POLICY = LOCAL." >&2
+                exit 1
+            fi
+            LOCAL_NUM_DATA="${NUM_NODES_FOR_CLIENTS}"
+        fi
+
+        echo "[+] POLICY = LOCAL: Ignoring NUM_DATA_SERVERS (${HERCULES_NUM_DATA}) and deploying ${LOCAL_NUM_DATA} data server(s) to match client nodes (ATTACHED = 1)."
+        export HERCULES_NUM_DATA="${LOCAL_NUM_DATA}"
+        INIT_HERCULES_NUM_DATA="${LOCAL_NUM_DATA}"
+        ATTACHED=1
+        # Replace the variables with the new variables in the configuration file
+        # if they are not already defined then we concatenate them.
+        if grep -q "^[[:space:]]*NUM_DATA_SERVERS[[:space:]]*=" "${CURR_HERCULES_CONF_FILE}"; then
+            update_config_line "NUM_DATA_SERVERS" "${HERCULES_NUM_DATA}" "${CURR_HERCULES_CONF_FILE}"
+        else
+            echo "NUM_DATA_SERVERS = ${HERCULES_NUM_DATA}" >> "${CURR_HERCULES_CONF_FILE}"
+        fi
+
+        if grep -q "^[[:space:]]*INIT_NUM_DATA_SERVERS[[:space:]]*=" "${CURR_HERCULES_CONF_FILE}"; then
+            update_config_line "INIT_NUM_DATA_SERVERS" "${INIT_HERCULES_NUM_DATA}" "${CURR_HERCULES_CONF_FILE}"
+        fi
+        
+        if grep -q "^[[:space:]]*ATTACHED[[:space:]]*=" "${CURR_HERCULES_CONF_FILE}"; then
+            update_config_line "ATTACHED" "1" "${CURR_HERCULES_CONF_FILE}"
+        else
+            echo "ATTACHED = 1" >> "${CURR_HERCULES_CONF_FILE}"
+        fi
+
+        if [[ -n "${UPPER_BOUND_MALLEABILITY}" && "${UPPER_BOUND_MALLEABILITY}" != "0" && "${UPPER_BOUND_MALLEABILITY}" -lt "${HERCULES_NUM_DATA}" ]]; then
+            echo "[Warning] UPPER_BOUND_MALLEABILITY (${UPPER_BOUND_MALLEABILITY}) < client node count (${HERCULES_NUM_DATA}) under POLICY = LOCAL; adjusting to ${HERCULES_NUM_DATA}." >&2
+            UPPER_BOUND_MALLEABILITY="${HERCULES_NUM_DATA}"
+            update_config_line "UPPER_BOUND_MALLEABILITY" "${UPPER_BOUND_MALLEABILITY}" "${CURR_HERCULES_CONF_FILE}"
+        fi
+    else
+        # Slurm not avaiable.
+        ATTACHED=1
+        if [ -n "${HERCULES_MPI_HOSTFILE_NAME}" ]; then
+            if [ ! -f "${HERCULES_MPI_HOSTFILE_NAME}" ]; then
+                echo "[Error] Client deployment file ${HERCULES_MPI_HOSTFILE_NAME} does not exist." >&2
+                exit 1
+            fi
+            if [ -z "${DATA_SERVER_FILE}" ]; then
+                DATA_SERVER_FILE="${HERCULES_MPI_HOSTFILE_NAME}"
+                LOCAL_NUM_DATA=$(grep -cve '^[[:space:]]*$' -e '^[[:space:]]*#' "${DATA_SERVER_FILE}" || true)
+            else
+                if [ ! -f "${DATA_SERVER_FILE}" ]; then
+                    echo "[Error] Data server file ${DATA_SERVER_FILE} does not exist." >&2
+                    exit 1
+                fi
+                missing_local_host=$(awk '
+                    FNR==NR { if ($1 != "" && $1 !~ /^#/) srv[$1]=1; next }
+                    ($1 != "" && $1 !~ /^#/ && !($1 in srv)) { print $1; exit }
+                ' "${DATA_SERVER_FILE}" "${HERCULES_MPI_HOSTFILE_NAME}")
+                if [ -n "${missing_local_host}" ]; then
+                    echo "[Error] POLICY = LOCAL requires a data server on every client node, but '${missing_local_host}' from ${HERCULES_MPI_HOSTFILE_NAME} is missing in ${DATA_SERVER_FILE}." >&2
+                    exit 1
+                fi
+                LOCAL_NUM_DATA=$(grep -cve '^[[:space:]]*$' -e '^[[:space:]]*#' "${DATA_SERVER_FILE}" || true)
+            fi
+        else
+            EFFECTIVE_DATA_HOSTFILE="${DATA_SERVER_FILE:-${HERCULES_DATA_HOSTFILE}}"
+            if [ -n "${EFFECTIVE_DATA_HOSTFILE}" ] && [ -f "${EFFECTIVE_DATA_HOSTFILE}" ]; then
+                data_file_nodes=$(grep -cve '^[[:space:]]*$' -e '^[[:space:]]*#' "${EFFECTIVE_DATA_HOSTFILE}" || true)
+                if [[ "${NUM_NODES_FOR_CLIENTS}" =~ ^[1-9][0-9]*$ ]]; then
+                    if [ "${data_file_nodes}" -lt "${NUM_NODES_FOR_CLIENTS}" ]; then
+                        echo "[Error] POLICY = LOCAL requires at least ${NUM_NODES_FOR_CLIENTS} data server nodes in ${EFFECTIVE_DATA_HOSTFILE} (found ${data_file_nodes})." >&2
+                        exit 1
+                    fi
+                    LOCAL_NUM_DATA="${NUM_NODES_FOR_CLIENTS}"
+                    if [ "${data_file_nodes}" -gt "${LOCAL_NUM_DATA}" ]; then
+                        grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' "${EFFECTIVE_DATA_HOSTFILE}" | head -n "${LOCAL_NUM_DATA}" > "${HERCULES_TEMPORAL_PATH}/local_data_hostfile"
+                        DATA_SERVER_FILE="${HERCULES_TEMPORAL_PATH}/local_data_hostfile"
+                    fi
+                else
+                    LOCAL_NUM_DATA="${data_file_nodes}"
+                fi
+            fi
+        fi
+
+        if [[ "${LOCAL_NUM_DATA}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "[+] POLICY = LOCAL: Ignoring NUM_DATA_SERVERS (${HERCULES_NUM_DATA}) and deploying ${LOCAL_NUM_DATA} data server(s) to match client nodes (ATTACHED = 1)."
+            export HERCULES_NUM_DATA="${LOCAL_NUM_DATA}"
+            INIT_HERCULES_NUM_DATA="${LOCAL_NUM_DATA}"
+            export HERCULES_NUM_DATA_SERVERS="${LOCAL_NUM_DATA}"
+            export HERCULES_ATTACHED=1
+            LOCAL_POLICY_ENV_INLINE="HERCULES_NUM_DATA_SERVERS=${HERCULES_NUM_DATA} HERCULES_ATTACHED=1 "
+        fi
+    fi
 }
 
 
@@ -627,6 +737,15 @@ MALLEABILITY_MEM_THRESHOLD_LOW=$(grep "^[[:space:]]*MALLEABILITY_MEM_THRESHOLD_L
 if [ -z "$INIT_HERCULES_NUM_DATA" ] || [ "$INIT_HERCULES_NUM_DATA" = "0" ] ; then
     INIT_HERCULES_NUM_DATA=$HERCULES_NUM_DATA
     echo "INIT_HERCULES_NUM_DATA = ${INIT_HERCULES_NUM_DATA}"
+fi
+
+CONF_POLICY=$(grep "^[[:space:]]*POLICY[[:space:]]*=" "${CURR_HERCULES_CONF_FILE}" | head -1 | awk '{print $3}')
+HERCULES_POLICY_VAL="${HERCULES_POLICY:-${CONF_POLICY}}"
+LOCAL_POLICY_ENV_INLINE=""
+
+# Under POLICY = LOCAL, ignore user-defined NUM_DATA_SERVERS and deploy 1 data server per client node with ATTACHED = 1.
+if [[ "${STATUS}" = "start" && "${HERCULES_POLICY_VAL}" = "LOCAL" ]]; then
+    ConfigureLocalPolicyDeployment
 fi
 
 # Resolve and validate CPU cores reserved per Hercules server.
@@ -1044,7 +1163,14 @@ if [[ "${VERBOSE}" -eq "1" ]]; then
 fi
 if [[ $SERVERS_HOSTFILES_OPTION -eq "0" && "$SLURM" -eq "1" ]]; then
     scontrol show hostnames "${SLURM_JOB_NODELIST}" > "${FULL_HOSTFILE}"
-    # scontrol show hostnames "$SLURM_JOB_NODELIST"
+    if [[ "${HERCULES_POLICY_VAL}" = "LOCAL" && -z "${HERCULES_MPI_HOSTFILE_NAME}" ]]; then
+        total_alloc_nodes=$(wc -l < "${FULL_HOSTFILE}")
+        required_nodes=$((HERCULES_NUM_METADATA + HERCULES_NUM_DATA))
+        if [[ "${total_alloc_nodes}" -lt "${required_nodes}" ]]; then
+            echo "## Error: POLICY = LOCAL requires at least ${required_nodes} Slurm nodes (${HERCULES_NUM_METADATA} metadata + ${HERCULES_NUM_DATA} client/data nodes), but only ${total_alloc_nodes} allocated." >&2
+            exit 1
+        fi
+    fi
 fi
 
 echo HERCULES_MOUNT_POINT - "${HERCULES_MOUNT_POINT}" - HERCULES_BLOCK_SIZE - "${HERCULES_BLOCK_SIZE}"
@@ -1197,7 +1323,7 @@ do
             ( rm -f "${START_FILE}" )
             if [[ "${VERBOSE}" -eq "1" ]]; then
                 echo "[ + ] Starting metadata server $i on $node..."
-                echo "Running cd ${HERCULES_BASH_PATH} && HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${META_INLINE_CLIENT_HOSTFILE}${COMMAND}"
+                echo "Running cd ${HERCULES_BASH_PATH} && ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${META_INLINE_CLIENT_HOSTFILE}${COMMAND}"
             fi
             ( cd ${HERCULES_BASH_PATH} && ( HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${COMMAND} || echo "STATUS = ERROR_LAUNCH_FAILED" > "${START_FILE}" ) ) &
         else
@@ -1207,9 +1333,9 @@ do
             ( ssh ${node} "$RM" )
             if [[ "${VERBOSE}" -eq "1" ]]; then
                 echo "[ + ] Starting metadata server $i on $node..."
-                echo "Running ssh ${node} cd ${HERCULES_BASH_PATH} && HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${META_INLINE_CLIENT_HOSTFILE}${COMMAND}"
+                echo "Running ssh ${node} cd ${HERCULES_BASH_PATH} && ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH=${HERCULES_BUILD_PATH} ${META_INLINE_CLIENT_HOSTFILE}${COMMAND}"
             fi
-            ( ssh ${node} "cd ${HERCULES_BASH_PATH} && ( HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}' ${META_INLINE_CLIENT_HOSTFILE}${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE} )" ) &
+            ( ssh ${node} "cd ${HERCULES_BASH_PATH} && ( ${LOCAL_POLICY_ENV_INLINE}HERCULES_CONF=${CURR_HERCULES_CONF_FILE} HERCULES_BUILD_PATH='${HERCULES_BUILD_PATH}' ${META_INLINE_CLIENT_HOSTFILE}${COMMAND} || echo 'STATUS = ERROR_LAUNCH_FAILED' > ${START_FILE} )" ) &
         fi
     else
         ## Deletes the file that we use to make sure that the server has started.
@@ -1265,7 +1391,9 @@ then
         # echo ${FULL_HOSTFILE}
         # echo ${HERCULES_ALLOC_DATA_HOSTFILE}
         # echo ${MALLEABILITY}
-        if [[ -n "${HERCULES_ALLOC_DATA_HOSTFILE}" && -f "${HERCULES_ALLOC_DATA_HOSTFILE}" ]]; then
+        if [[ "${HERCULES_POLICY_VAL}" = "LOCAL" && -n "${HERCULES_MPI_HOSTFILE_NAME}" && -f "${HERCULES_MPI_HOSTFILE_NAME}" ]]; then
+            grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' "${HERCULES_MPI_HOSTFILE_NAME}" > "${HERCULES_DATA_HOSTFILE}"
+        elif [[ -n "${HERCULES_ALLOC_DATA_HOSTFILE}" && -f "${HERCULES_ALLOC_DATA_HOSTFILE}" ]]; then
             head -n "${HERCULES_NUM_DATA}" "${HERCULES_ALLOC_DATA_HOSTFILE}" > "${HERCULES_DATA_HOSTFILE}"
         else
             tail -n +$((HERCULES_NUM_METADATA+1)) "${FULL_HOSTFILE}" | head -n "${HERCULES_NUM_DATA}" > "${HERCULES_DATA_HOSTFILE}"
@@ -1400,6 +1528,14 @@ unset DEFAULT_CPUS
 unset CONF_SERVER_CPUS
 unset SERVER_CPUS_RAW
 unset MPI_VERSION_OUT
+unset CONF_POLICY
+unset HERCULES_POLICY_VAL
+unset LOCAL_NUM_DATA
+unset LOCAL_POLICY_ENV_INLINE
+unset EFFECTIVE_DATA_HOSTFILE
+unset data_file_nodes
+unset total_alloc_nodes
+unset required_nodes
 
 
 # if [[ "$SLURM" -eq "0" ]]; then

@@ -5656,11 +5656,13 @@ int handle_read_operation(p_argv *arguments, std::string &key, uint32_t op_type,
 			slog_warn("Invalid num of data storage servers, using 1 as default.");
 			num_data_servers = 1;
 		}
+		// On LOCAL policy, stride is always 1 because blocks are in the same server.
+		int prefetch_stride = (!strcmp(arguments->args->policy, "LOCAL")) ? 1 : num_data_servers;
 
 		ssize_t buffer_offset = hierarchical_map->HierarchicalMapGetPrefetch(
 		    base_key,
 		    current_block_id,
-		    num_data_servers,
+		    prefetch_stride,
 		    prefetch_buffer,
 		    prefetch_size);
 
@@ -8776,9 +8778,11 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 			{
 				// fprintf(stderr, "%s found", key.c_str());
 				// pthread_mutex_lock(&memory_protect);
+				bool was_dirty = false;
 				dataset = (dataset_info *)address_;
 				if (!strncmp(dataset->status, STATUS_DIRTY, strlen(STATUS_DIRTY)))
 				{ // dataset is dirty. We will delete from the garbage collector.
+					was_dirty = true;
 					slog_debug("Dirty dataset found %s on SET operation, recovering from the garbage collector.", key.c_str());
 					int ret = hierarchical_map->HierarchicalMapPopFromGarbageCollector(key);
 					if (ret == 0)
@@ -8897,6 +8901,10 @@ int stat_worker_helper(p_argv *arguments, char *req, void *map_server_eps)
 						// memcpy(dataset, received_struct, sizeof(dataset_info));
 						// dataset->intervals = (IntervalEntry **)malloc(sizeof(IntervalEntry *) * received_struct->num_intervals);
 						pthread_mutex_lock(&memory_protect);
+						if (was_dirty)
+						{
+							dataset->owner_server_id = received_struct->owner_server_id;
+						}
 						PrintIntervals((dataset_info *)dataset);
 
 						for (size_t i = 0; i < received_struct->num_intervals; i++)

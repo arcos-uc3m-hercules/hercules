@@ -1,14 +1,18 @@
 #define _DEFAULT_SOURCE
+#include "shared_memory.h"
+#include "arg_parser.h"
+#include "slog.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/types.h>
+#include <string.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
-#include <string.h>
+#include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
-#include "slog.h"
-#include "shared_memory.h"
+
+extern struct arguments args;
 
 // key_t getKeySM(char *file, int identifier)
 key_t getKeySM()
@@ -51,16 +55,39 @@ key_t getKeySMByBlock(const char *file_name, int block_id)
 	if (block_id == 0)
 	{
 		unique_value--;
-		block_id=unique_value;
+		block_id = unique_value;
 	}
-	
 
-	// return MurmurOAAT32(full_name);
-	key_t key;
-	if ((key = ftok("/lustre/uc3m_a0/sciot/gesanche/test-io500/shm_aux", block_id)) == -1) {
-        perror("ftok");
-        exit(1);
-    }
+	// Prefer data_hostfile (unique per deployment), falling back to env var,
+	// active config file, or /tmp so ftok always gets an existing path.
+	const char *env_data_hostfile = NULL;
+	key_t key = -1;
+	if (args.data_hostfile[0] != '\0')
+	{
+		key = ftok(args.data_hostfile, block_id);
+	}
+	if (key == -1)
+	{
+		env_data_hostfile = getenv("HERCULES_DATA_HOSTFILE");
+		if (env_data_hostfile != NULL && env_data_hostfile[0] != '\0')
+		{
+			key = ftok(env_data_hostfile, block_id);
+		}
+	}
+	if (key == -1 && args.configuration_file_path[0] != '\0')
+	{
+		key = ftok(args.configuration_file_path, block_id);
+	}
+	if (key == -1)
+	{
+		key = ftok("/tmp", block_id);
+	}
+	if (key == -1)
+	{
+		fprintf(stderr, "HERCULES_ERR_GETKEYSMBYBLOCK_FTOK: Failed to generate shared memory key (data_hostfile='%s', conf='%s'): %s\n", args.data_hostfile, args.configuration_file_path, strerror(errno));
+		slog_error("HERCULES_ERR_GETKEYSMBYBLOCK_FTOK: Failed to generate shared memory key (data_hostfile='%s', conf='%s'): %s", args.data_hostfile, args.configuration_file_path, strerror(errno));
+		return -1;
+	}
 	return key;
 }
 
@@ -110,17 +137,16 @@ int getIdentifierSM(key_t keySM, long sizeSM)
 		slog_error("HERCULES_ERR_GET_IDENTIFIER_SHM_INVALID_SIZE: %ld\n", sizeSM);
 		return -1;
 	}
-	
+
 	int idSM = 0;
 	slog_debug("Creating identifier for key %d and size %ld", keySM, sizeSM);
 	// fprintf(stderr, "Creating identifier for key %d and size %ld\n", keySM, sizeSM);
 
 	idSM = shmget(
-		keySM,
-		sizeSM,
-		IPC_CREAT | IPC_EXCL  | 0666); // genera la memoria compartida
+	    keySM,
+	    sizeSM,
+	    IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
 
-	
 	int max_tries = 100;
 	srand(time(NULL));
 	while (idSM == -1 && max_tries != 0)
@@ -131,9 +157,9 @@ int getIdentifierSM(key_t keySM, long sizeSM)
 		int r = rand();
 		keySM = getpid() * r;
 		idSM = shmget(
-			keySM,
-			sizeSM,
-			IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
+		    keySM,
+		    sizeSM,
+		    IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
 		max_tries--;
 	}
 	if (idSM == -1)
@@ -161,9 +187,9 @@ void *createSM(int idSM)
 	void *ptrSM;
 
 	ptrSM = shmat(
-		idSM,
-		NULL,
-		0); // creando puntero a la memoria compartida
+	    idSM,
+	    NULL,
+	    0); // creando puntero a la memoria compartida
 
 	if (ptrSM == NULL)
 	{
@@ -194,9 +220,9 @@ SharedMemory *setContentSM(key_t key, long contentSize, const void *content)
 	// SM->key = getpid() * idContent;
 	SM->key = key;
 	SM->id = shmget(
-		SM->key,
-		contentSize,
-		IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
+	    SM->key,
+	    contentSize,
+	    IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
 
 	srand(time(NULL));
 	while (SM->id == -1)
@@ -206,15 +232,15 @@ SharedMemory *setContentSM(key_t key, long contentSize, const void *content)
 		int r = rand();
 		SM->key = getpid() * r;
 		SM->id = shmget(
-			SM->key,
-			contentSize,
-			IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
+		    SM->key,
+		    contentSize,
+		    IPC_CREAT | IPC_EXCL | 0666); // genera la memoria compartida
 	}
 
 	SM->content = shmat(
-		SM->id,
-		NULL,
-		0); // creando puntero a la memoria compartida
+	    SM->id,
+	    NULL,
+	    0); // creando puntero a la memoria compartida
 
 	if (SM->content == NULL)
 	{
@@ -250,14 +276,13 @@ void *setContentSMByID(int id, long contentSize, const void *content)
 		fprintf(stderr, "HERCULES_ERR_SET_CONTENT_SHM_BY_ID_INVALID_CONTENT\n");
 		return NULL;
 	}
-	
 
 	void *shm_pointer = shmat(
-		id,
-		NULL,
-		0); // creando puntero a la memoria compartida
+	    id,
+	    NULL,
+	    0); // creando puntero a la memoria compartida
 
-	if (shm_pointer == (void *) -1)
+	if (shm_pointer == (void *)-1)
 	{
 		char err_msg[1024];
 		sprintf(err_msg, "--Error: Shared memory %d was not created--", id);
@@ -282,11 +307,11 @@ void *getContentSMByID(int id)
 	}
 
 	void *content = shmat(
-		id,
-		NULL,
-		0); // creando puntero a la memoria compartida
+	    id,
+	    NULL,
+	    0); // creando puntero a la memoria compartida
 
-	if (content == (void *) -1)
+	if (content == (void *)-1)
 	{
 		char err_msg[1024];
 		sprintf(err_msg, "HERCULES_ERR_GET_CONTENT_SHM_BY_ID: %d", id);
@@ -294,7 +319,6 @@ void *getContentSMByID(int id)
 		slog_error("%s\n", err_msg);
 		return NULL;
 	}
-	
 
 	slog_debug("getting data from shared memory with identifier %d", id);
 	return content;
@@ -324,9 +348,9 @@ SharedMemory *getContentSM(int key, long contentSize)
 	SM->id = -1;
 	SM->key = key;
 	SM->id = shmget(
-		SM->key,
-		contentSize,
-		IPC_CREAT | 0666); // genera la memoria compartida
+	    SM->key,
+	    contentSize,
+	    IPC_CREAT | 0666); // genera la memoria compartida
 
 	if (SM->id == -1)
 	{
@@ -336,9 +360,9 @@ SharedMemory *getContentSM(int key, long contentSize)
 	}
 
 	SM->content = shmat(
-		SM->id,
-		NULL,
-		0); // creando puntero a la memoria compartida
+	    SM->id,
+	    NULL,
+	    0); // creando puntero a la memoria compartida
 
 	if (SM->content == NULL)
 	{

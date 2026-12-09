@@ -1,9 +1,9 @@
-#include <stdio.h>
+#include "policies.h"
+#include "crc.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "crc.h"
-#include "policies.h"
 
 // Default session policy: ROUND ROBIN.
 // int32_t session_plcy = ROUND_ROBIN_;
@@ -84,10 +84,33 @@ uint32_t get_policy_number(const char *policy_string)
 	return session_policy;
 }
 
+int is_local_server_host(const char *server_host, const char *node_name, const char *node_ip)
+{
+	if (server_host == NULL || server_host[0] == '\0')
+	{
+		return 0;
+	}
+	if (!strcmp(server_host, "localhost") || !strcmp(server_host, "127.0.0.1"))
+	{
+		return 1;
+	}
+	// hostname is equals to the current node.
+	if (node_name != NULL && node_name[0] != '\0' && !strcmp(server_host, node_name))
+	{
+		return 1;
+	}
+	// ip is the same of the current node.
+	if (node_ip != NULL && node_ip[0] != '\0' && !strcmp(server_host, node_ip))
+	{
+		return 1;
+	}
+	return 0;
+}
+
 int32_t set_policy_dataset(dataset_info **dataset)
 {
-	// Save the connection to the imss server running in the same node.
-	matching_node_socket = (*dataset)->local_conn;
+	// Prioritize the dataset owner server when available, falling back to the client's local server.
+	matching_node_socket = ((*dataset)->owner_server_id >= 0) ? (*dataset)->owner_server_id : (*dataset)->local_conn;
 	slog_info("matching_node_socket = %d", matching_node_socket);
 	(*dataset)->session_plcy = get_policy_number((*dataset)->policy);
 	if ((*dataset)->session_plcy < 0)
@@ -208,7 +231,7 @@ int32_t CRC(int32_t n_servers, const char *fname, int32_t bytes_)
 	return next_server;
 }
 
-/** 
+/**
  * @deprecated
  */
 void FindNameForPolicy(const char *fname, char *passed_name, char server_type)
@@ -248,12 +271,12 @@ void FindNameForPolicy(const char *fname, char *passed_name, char server_type)
  * @return next server number (positive integer, >= 0) to send the operation according to the policy, on error -1 is returned,
  */
 int32_t find_server(
-	int32_t n_servers,
-	int32_t n_msg,
-	const char *fname,
-	int32_t op_type,
-	char server_type,
-	int32_t session_plcy)
+    int32_t n_servers,
+    int32_t n_msg,
+    const char *fname,
+    int32_t op_type,
+    char server_type,
+    int32_t session_plcy)
 {
 	int32_t next_server = -1;
 	// TODO: delete passed_name from all functions.
@@ -327,6 +350,24 @@ int32_t find_server(
 
 	// Follow a LOCAL distribution.
 	case LOCAL_:
+	{
+		slog_debug("op_type=%d, server_type=%c, matching_node_socket=%d", op_type, server_type, matching_node_socket);
+		if (server_type == TYPE_METADATA_SERVER)
+		{ // Metadata servers keep using RoundRobin regardless of data policy.
+			next_server = RoundRobin(n_servers, n_msg, fname);
+		}
+		else if (matching_node_socket >= 0 && matching_node_socket < n_servers)
+		{
+			next_server = matching_node_socket;
+		}
+		else
+		{
+			slog_error("HERCULES_ERR_FIND_SERVER_NO_LOCAL_SERVER: matching_node_socket=%d, n_servers=%d, fname=%s", matching_node_socket, n_servers, fname);
+			fprintf(stderr, "HERCULES_ERR_FIND_SERVER_NO_LOCAL_SERVER: matching_node_socket=%d, n_servers=%d, fname=%s\n", matching_node_socket, n_servers, fname);
+			return -1;
+		}
+		break;
+	}
 	// ZERO COPY follows LOCAL distribution but reducing memory copies.
 	case ZCOPY_:
 	{

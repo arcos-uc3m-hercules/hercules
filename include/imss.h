@@ -263,6 +263,9 @@ typedef struct
 	int32_t n_servers;
 	/*************** USED EXCLUSIVELY BY LOCAL DATASETS ***************/
 
+	// Data server ID where the dataset was created (used by LOCAL policy).
+	int32_t owner_server_id = -1;
+
 	// Vector of characters specifying the position of each data element.
 	// uint16_t *data_locations;
 	// Number of blocks written by the client in the current session.

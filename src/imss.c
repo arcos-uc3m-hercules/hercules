@@ -1389,6 +1389,7 @@ int32_t stat_init(char *stat_hostfile, uint64_t port, int32_t num_stat_servers, 
 	}
 
 	memset(&empty_dataset, 0, sizeof(dataset_info));
+	empty_dataset.owner_server_id = -1;
 	memset(&empty_imss, 0, sizeof(imss));
 
 	if (init_glib_structures() != 0)
@@ -1855,8 +1856,7 @@ int32_t open_imss(char *imss_uri, uint32_t *num_active_storages)
 
 		if (process_type == proccess_type_t::BACKEND)
 		{ // in the backend, we check if a server is trying to connect to itself.
-			if ((len_client_node > 0 && !strncmp(new_imss.info.ips[i], client_node, len_client_node)) ||
-			    (client_ip[0] != '\0' && !strncmp(new_imss.info.ips[i], client_ip, strlen(new_imss.info.ips[i]))))
+			if (is_local_server_host(new_imss.info.ips[i], client_node, client_ip))
 			{
 				new_imss.conns.matching_server = i;
 				matching_server_id = i;
@@ -1964,7 +1964,7 @@ int32_t open_imss(char *imss_uri, uint32_t *num_active_storages)
 		// fprintf(stderr, "[IMSS] Created endpoint with %s\n", (new_imss.info.ips)[i]);
 		// Save the current socket value when the IMSS ip matches the clients' one.
 		slog_debug("ips=%s, client_node=%s, client_ip=%s", (new_imss.info.ips)[i], client_node, client_ip);
-		if (!strncmp((new_imss.info.ips)[i], client_node, len_client_node) || !strncmp((new_imss.info.ips)[i], client_ip, strlen(new_imss.info.ips[i])))
+		if (is_local_server_host((new_imss.info.ips)[i], client_node, client_ip))
 		{
 			new_imss.conns.matching_server = i;
 			// fprintf(stderr, "Attach deployment found in %s\n", client_node);
@@ -1977,6 +1977,11 @@ int32_t open_imss(char *imss_uri, uint32_t *num_active_storages)
 	*num_active_storages = new_imss.info.num_storages;
 
 	new_imss.info.session_plcy = get_policy_number(POLICY);
+	if (process_type == proccess_type_t::FRONTEND && new_imss.info.session_plcy == LOCAL_ && new_imss.conns.matching_server < 0)
+	{
+		slog_error("HERCULES_ERR_OPEN_IMSS_NO_LOCAL_SERVER: LOCAL policy requires a data server running on client node %s (%s)", client_node, client_ip);
+		fprintf(stderr, "HERCULES_ERR_OPEN_IMSS_NO_LOCAL_SERVER: LOCAL policy requires a data server running on client node %s (%s)\n", client_node, client_ip);
+	}
 	curr_imss = new_imss;
 
 	// If the struct was found within the vector but uninitialized, once updated, store it in the same position.
@@ -2165,8 +2170,7 @@ int32_t AddBackEndServer2Imss(imss *local_imss_, int at_position)
 		local_imss_->conns.id[k] = k;
 
 	// Check if the new server matches the local node/IP
-	if (!strncmp((local_imss_->info.ips)[i], client_node, len_client_node) ||
-	    !strncmp((local_imss_->info.ips)[i], client_ip, strlen(local_imss_->info.ips[i])))
+	if (is_local_server_host((local_imss_->info.ips)[i], client_node, client_ip))
 	{
 		local_imss_->conns.matching_server = i;
 		matching_server_id = i;
@@ -3121,11 +3125,25 @@ int32_t create_dataset(char *dataset_uri,
 	// Save the associated metadata of the current dataset.
 	strcpy(new_dataset->uri_, dataset_uri);
 	strcpy(new_dataset->policy, policy);
+	new_dataset->session_plcy = get_policy_number(policy);
 	new_dataset->num_data_elem = num_data_elem;
 	new_dataset->data_entity_size = data_elem_size * 1024; // dataset in kilobytes
 	// new_dataset->imss_d = curr_dataset->imss_d;			  // associated_imss_indx;
 	new_dataset->imss_d = associated_imss_indx;
 	new_dataset->local_conn = associated_imss.conns.matching_server;
+	new_dataset->owner_server_id = -1;
+	if (new_dataset->session_plcy == LOCAL_)
+	{
+		int32_t local_srv = (associated_imss.conns.matching_server >= 0) ? associated_imss.conns.matching_server : matching_server_id;
+		if (local_srv < 0)
+		{
+			slog_error("HERCULES_ERR_CREATE_DATASET_NO_LOCAL_SERVER: No local data server found on node %s for dataset %s", client_node, dataset_uri);
+			fprintf(stderr, "HERCULES_ERR_CREATE_DATASET_NO_LOCAL_SERVER: No local data server found on node %s for dataset %s\n", client_node, dataset_uri);
+			free(new_dataset);
+			return -1;
+		}
+		new_dataset->owner_server_id = local_srv;
+	}
 	new_dataset->size = 0;
 
 	char first_parent_dir[PATH_MAX] = {0};
@@ -3163,6 +3181,7 @@ int32_t create_dataset(char *dataset_uri,
 		new_dataset->n_servers_when_created = curr_imss.info.num_rw_storages;
 	}
 
+	// TODO: handle replication factor for LOCAL policy.
 	new_dataset->repl_factor = (repl_factor < new_dataset->n_servers) ? (repl_factor) : (new_dataset->n_servers);
 	new_dataset->repl_type = repl_type;
 
@@ -4891,6 +4910,7 @@ static int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info *
 		dataset_info_aux->first_block_id = fresh_dataset->first_block_id;
 		dataset_info_aux->last_block_id = fresh_dataset->last_block_id;
 		dataset_info_aux->n_servers = fresh_dataset->n_servers;
+		dataset_info_aux->owner_server_id = fresh_dataset->owner_server_id;
 		fresh_dataset->intervals = NULL;
 		fresh_dataset->num_intervals = 0;
 		fresh_dataset->capacity = 0;
@@ -4998,6 +5018,7 @@ int32_t get_data_location(char *dataset_uri, int32_t dataset_id, int32_t data_id
 
 		// curr_imss = g_array_index(imssd, imss, curr_dataset->imss_d);
 		curr_imss = g_array_index(imssd, imss, curr_dataset->imss_d);
+		curr_dataset->local_conn = (curr_imss.conns.matching_server >= 0) ? curr_imss.conns.matching_server : matching_server_id;
 		// slog_debug("Intervals add: %p", curr_dataset->intervals);
 		slog_debug("curr_dataset->uri=%s, curr_dataset->imss_d=%d, curr_dataset->repl_factor=%d, dataset_id=%d, curr_dataset->policy=%s, curr_dataset->n_servers=%d, curr_dataset->n_servers_when_created=%d", curr_dataset->uri_, curr_dataset->imss_d, curr_dataset->repl_factor, dataset_id, curr_dataset->policy, curr_dataset->n_servers, curr_dataset->n_servers_when_created);
 
@@ -5039,6 +5060,27 @@ int32_t get_data_location(char *dataset_uri, int32_t dataset_id, int32_t data_id
 		slog_fatal("HERCULES_ERR_FIND_SERVER_VIEW: No valid topology view found (target_view_id=%d, num_views=%d)", target_view_id, curr_imss.info.num_views);
 		fprintf(stderr, "HERCULES_ERR_FIND_SERVER_VIEW: No valid topology view found (target_view_id=%d, num_views=%d)\n", target_view_id, curr_imss.info.num_views);
 		return -1;
+	}
+
+	if (curr_dataset->session_plcy == LOCAL_)
+	{
+		// server running in the same machine as the client.
+		int32_t local_srv = (curr_imss.conns.matching_server >= 0) ? curr_imss.conns.matching_server : matching_server_id;
+		// target server that has the block. Could be different of
+		// the local_srv.
+		int32_t target_srv = (curr_dataset->owner_server_id >= 0) ? curr_dataset->owner_server_id : local_srv;
+		if (target_srv < 0 || target_srv >= (int32_t)curr_imss.info.num_storages || curr_imss.conns.eps == NULL || curr_imss.conns.eps[target_srv] == NULL)
+		{
+			slog_error("HERCULES_ERR_GET_DATA_LOCATION_INVALID_LOCAL_SERVER: target_srv=%d, owner_server_id=%d, local_srv=%d, num_storages=%d, dataset=%s", target_srv, curr_dataset->owner_server_id, local_srv, curr_imss.info.num_storages, curr_dataset->uri_);
+			fprintf(stderr, "HERCULES_ERR_GET_DATA_LOCATION_INVALID_LOCAL_SERVER: target_srv=%d, owner_server_id=%d, local_srv=%d, num_storages=%d, dataset=%s\n", target_srv, curr_dataset->owner_server_id, local_srv, curr_imss.info.num_storages, curr_dataset->uri_);
+			return -1;
+		}
+		if (view_out != NULL)
+		{
+			*view_out = view;
+		}
+		slog_debug("[get_data_location] LOCAL policy resolved target_srv=%d (owner=%d, local=%d) for %s$%d", target_srv, curr_dataset->owner_server_id, local_srv, curr_dataset->uri_, data_id);
+		return target_srv;
 	}
 
 	int32_t logical_server = find_server(view->num_servers, data_id, curr_dataset->original_name, op_type, TYPE_DATA_SERVER, curr_dataset->session_plcy);
@@ -6531,7 +6573,7 @@ ssize_t get_ndata_with_target(char *dataset_uri, int32_t dataset_id, int32_t dat
 	key_t shm_key = -1;
 	int shm_id = -1;
 	int server_id = -1;
-	int use_local = 0;
+	int use_zcopy = 0;
 	void *content = NULL;
 	if (data_id == 0)
 		to_read = sizeof(struct stat);
@@ -6540,9 +6582,9 @@ ssize_t get_ndata_with_target(char *dataset_uri, int32_t dataset_id, int32_t dat
 	{
 		server_id = repl_servers[i];
 		// use_local = ((session_policy == LOCAL_ || session_policy == ZCOPY_) && server_id == matching_server_id);
-		use_local = ((session_policy == LOCAL_ || session_policy == ZCOPY_) && server_id == matching_server_id);
+		use_zcopy = (session_policy == ZCOPY_ && server_id == matching_server_id);
 		//  Key related to the requested data element.
-		if (use_local)
+		if (use_zcopy)
 		{
 			// get the key for the shared memory. It will be send to the server.
 			shm_key = getKeySMByBlock(dataset_uri, data_id);
@@ -6694,7 +6736,7 @@ ssize_t get_ndata_with_target(char *dataset_uri, int32_t dataset_id, int32_t dat
 		}
 
 		// Control replies longer than the requested read size must never overflow the caller's read buffer.
-		if (!use_local && to_read > 0 && msg_length > (size_t)to_read)
+		if (!use_zcopy && to_read > 0 && msg_length > (size_t)to_read)
 		{
 			char *ctrl_buf = (char *)malloc(msg_length + 1);
 			if (ctrl_buf == NULL)
@@ -6859,7 +6901,7 @@ ssize_t get_ndata_with_target(char *dataset_uri, int32_t dataset_id, int32_t dat
 			slog_info("OK!, length=%ld", size_received_data);
 
 			// TODO: do not delete this, is to work with shared memory.
-			if (use_local)
+			if (use_zcopy)
 			{
 				// SharedMemory *sh_memory_struct = getContentSM(shm_key, to_read);
 				// void *content = getContentSMByID(shm_id);
@@ -6886,7 +6928,7 @@ ssize_t get_ndata_with_target(char *dataset_uri, int32_t dataset_id, int32_t dat
 			pthread_mutex_unlock(&lock_network);
 			return (ssize_t)size_received_data;
 		}
-		if (use_local)
+		if (use_zcopy)
 		{
 			// detach shared memory.
 			unlinkSM(content);
@@ -6963,7 +7005,7 @@ ssize_t get_ndata_prefetch(char *dataset_uri, int32_t dataset_id, int32_t data_i
 
 	int offset = 0;
 	// Calculate the approximate size for prefetching based on blocks requested per server
-	size_t num_blocks_per_server = (num_blocks_to_read + curr_imss_storages - 1) / curr_imss_storages;
+	size_t num_blocks_per_server = (session_policy == LOCAL_) ? num_blocks_to_read : (num_blocks_to_read + curr_imss_storages - 1) / curr_imss_storages;
 	if (num_blocks_per_server == 0)
 	{
 		num_blocks_per_server = 1;
@@ -6980,7 +7022,7 @@ ssize_t get_ndata_prefetch(char *dataset_uri, int32_t dataset_id, int32_t data_i
 	for (int32_t i = 0; i < replication_factor; i++)
 	{
 		//  Key related to the requested data element.
-		if (session_policy == LOCAL_ || session_policy == ZCOPY_)
+		if (session_policy == ZCOPY_)
 		{
 			sprintf(mode, "LOCALGET");
 		}
@@ -7145,7 +7187,7 @@ ssize_t start_block_request(char *dataset_uri, int32_t dataset_id, int32_t data_
 	for (int32_t i = 0; i < replication_factor; i++)
 	{
 		//  Key related to the requested data element.
-		if (session_policy == LOCAL_ || session_policy == ZCOPY_)
+		if (session_policy == ZCOPY_)
 		{
 			sprintf(mode, "LOCALGET");
 		}
@@ -7430,7 +7472,6 @@ int32_t wait_ack_set_data(char **response_buffer, ucp_ep_h ep, int async)
 	size_t size_received_data = recv_data(ucp_worker_data, ep, *response_buffer, msg_length, local_data_uid, async);
 	return (int32_t)size_received_data;
 }
-
 
 /**
  * @brief Generates a request-scoped UCX tag distinct from base_uid so SET_ASYNC traffic never collides with SYNC local_data_uid replies.
@@ -7850,14 +7891,14 @@ int32_t start_async_write(AsyncWriteRequest *req)
 		int32_t session_policy = curr_dataset->session_plcy;
 		uint32_t n_server_ = (uint32_t)n_server;
 		int server_id = (int)n_server_;
-		int use_local = 0;
-		if ((session_policy == LOCAL_ || session_policy == ZCOPY_) && server_id == matching_server_id)
+		int use_zcopy = 0;
+		if (session_policy == ZCOPY_ && server_id == matching_server_id)
 		{
-			use_local = 1;
+			use_zcopy = 1;
 		}
 
 		// Multi-replica or LOCAL shared-memory writes run through the synchronous path.
-		if (repl_factor > 1 || use_local)
+		if (repl_factor > 1 || use_zcopy)
 		{
 			pthread_mutex_unlock(&lock_network);
 			int32_t sync_ret = set_data(req->dataset_uri, req->dataset_id, req->data_id, req->buffer, req->size, req->offset, SYNC, req->retries, req->op_type);
@@ -8103,7 +8144,7 @@ int32_t set_data(char *dataset_uri, int32_t dataset_id, int32_t data_id, const v
 
 	// char *node_hostname = NULL;
 	char node_hostname[512] = {"\0"};
-	int use_local = 0;
+	int use_zcopy = 0;
 	int server_id = 0;
 
 	// Send the data block to every server implementing redundancy.
@@ -8121,7 +8162,7 @@ int32_t set_data(char *dataset_uri, int32_t dataset_id, int32_t data_id, const v
 			pthread_mutex_unlock(&lock_network);
 			return -ENOSPC;
 		}
-		use_local = ((session_policy == LOCAL_ || session_policy == ZCOPY_) && server_id == matching_server_id);
+		use_zcopy = (session_policy == ZCOPY_ && server_id == matching_server_id);
 		const char *op_mode = get_protocol_command(op_type, async);
 
 		if (data_id == 0)
@@ -8167,7 +8208,7 @@ int32_t set_data(char *dataset_uri, int32_t dataset_id, int32_t data_id, const v
 		}
 
 		// when "LOCAL" or "ZCOPY_" is in use, we copy the data to shared memory.
-		if (use_local)
+		if (use_zcopy)
 		{
 			key_t shm_key = getKeySMByBlock(dataset_uri, data_id);
 			int shm_id = getIdentifierSM(shm_key, size);
@@ -8501,7 +8542,19 @@ char **get_dataloc(const char *dataset,
 
 	int32_t server;
 	// Find the server storing the corresponding block.
-	if ((server = find_server(where_imss.info.num_storages, data_id, where_dataset->uri_, GET, TYPE_DATA_SERVER, where_dataset->session_plcy)) < 0)
+	if (where_dataset->session_plcy == LOCAL_)
+	{ // Local policy.
+		int32_t target_srv = (where_dataset->owner_server_id >= 0) ? where_dataset->owner_server_id : matching_server_id;
+		if (target_srv < 0 || target_srv >= where_imss.info.num_storages)
+		{
+			slog_error("HERCULES_ERR_GETDATALOC_INVALID_LOCAL_SERVER: target_srv=%d, num_storages=%d", target_srv, where_imss.info.num_storages);
+			fprintf(stderr, "HERCULES_ERR_GETDATALOC_INVALID_LOCAL_SERVER: target_srv=%d, num_storages=%d\n", target_srv, where_imss.info.num_storages);
+			return NULL;
+		}
+		server = target_srv;
+	}
+	// Other policies.
+	else if ((server = find_server(where_imss.info.num_storages, data_id, where_dataset->uri_, GET, TYPE_DATA_SERVER, where_dataset->session_plcy)) < 0)
 	{
 		slog_fatal("ERRIMSS_GETDATALOC_FINDSERVER");
 		return NULL;

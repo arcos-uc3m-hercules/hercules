@@ -17,6 +17,7 @@
 //Method specifying the policy.
 uint32_t get_policy_number(const char *policy_string);
 int32_t set_policy_dataset  (dataset_info ** dataset);
+int is_local_server_host(const char *server_host, const char *node_name, const char *node_ip);
 
 /**
  * @brief Method retriving the policy number setted by the "set_policy" method.
