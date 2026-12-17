@@ -3091,7 +3091,11 @@ extern "C"
 			// free(imss_path);
 			return -ENOENT;
 		}
-		imss_unlink(imss_path, stats);
+		int unlink_ret = imss_unlink(imss_path, stats);
+		if (unlink_ret < 0)
+		{
+			return unlink_ret;
+		}
 		// free(imss_path);
 		return 0;
 	}
@@ -3123,7 +3127,7 @@ extern "C"
 		{
 			slog_error("HERCULES_ERR_UNLINK_CACHE_DATASET: failed for %s (ret=%d)", imss_path, cache_ret);
 			fprintf(stderr, "HERCULES_ERR_UNLINK_CACHE_DATASET: failed for %s (ret=%d)\n", imss_path, cache_ret);
-			return -1;
+			return -EIO;
 		}
 
 		// to erase metadata in the backend.
@@ -3177,11 +3181,9 @@ extern "C"
 			break;
 		}
 		default: // error deleting the dataset.
-			char msg_err[MAX_PATH] = {0};
-			snprintf(msg_err, MAX_PATH, "ERR_HERCULES_UNLINK_DATASET: %s", imss_path);
-			perror(msg_err);
-			slog_error("%s", msg_err);
-			ret = -1;
+			slog_error("ERR_HERCULES_UNLINK_DATASET: %s (ret=%d)", imss_path, ret);
+			fprintf(stderr, "ERR_HERCULES_UNLINK_DATASET: %s (ret=%d)\n", imss_path, ret);
+			ret = -EIO;
 			break;
 		}
 

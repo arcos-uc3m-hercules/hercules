@@ -2774,11 +2774,45 @@ static int32_t sync_topology_views_from_metadata(imss *target_imss)
 		return -1;
 	}
 
+	// Refuse to overwrite local views if the metadata server already
+	// compacted/expanded ips[] while this client still holds old
+	// uncompacted conns.eps[] indices.
+	bool layout_matches = (remote_info.num_storages == target_imss->info.num_storages &&
+			       remote_info.ips != NULL && target_imss->info.ips != NULL);
+	if (layout_matches)
+	{
+		for (int32_t i = 0; i < remote_info.num_storages; i++)
+		{
+			if (remote_info.ips[i] == NULL || target_imss->info.ips[i] == NULL ||
+			    strcmp(remote_info.ips[i], target_imss->info.ips[i]) != 0)
+			{
+				layout_matches = false;
+				break;
+			}
+		}
+	}
+
+	if (!layout_matches)
+	{
+		slog_warn("[sync_topology_views_from_metadata] Skipping view sync: local host count (%d) differs from metadata (%d); endpoint refresh required", target_imss->info.num_storages, remote_info.num_storages);
+		if (remote_info.ips != NULL)
+		{
+			for (int32_t i = 0; i < remote_info.num_storages; i++)
+			{
+				free(remote_info.ips[i]);
+			}
+			free(remote_info.ips);
+		}
+		return -2;
+	}
+
 	if (remote_info.num_views > 0 && remote_info.num_views <= MAX_TOPOLOGY_VIEWS)
 	{
 		memcpy(target_imss->info.views, remote_info.views, sizeof(target_imss->info.views));
 		target_imss->info.num_views = remote_info.num_views;
 		target_imss->info.current_view_id = remote_info.current_view_id;
+		target_imss->info.num_rw_storages = remote_info.num_rw_storages;
+		memcpy(target_imss->info.server_states, remote_info.server_states, sizeof(target_imss->info.server_states));
 		slog_malleability("[sync_topology_views_from_metadata] Synced %d views (current_view_id=%d) from metadata server", target_imss->info.num_views, target_imss->info.current_view_id);
 	}
 
@@ -4290,7 +4324,13 @@ int32_t unlink_dataset(const char *dataset_uri, int32_t dataset_id, int deep)
 
 	// Server containing the corresponding data to be retrieved.
 	if ((n_server = get_data_location((char *)dataset_uri, dataset_id, dataset_id, GET, NULL, NULL)) == -1)
+	{
+		if (deep < MAX_RETRIES && TO_RECORD_INTERVALS && get_malleability_changes((char *)dataset_uri, NULL) == 1)
+		{
+			return unlink_dataset(dataset_uri, dataset_id, deep + 1);
+		}
 		return -1;
+	}
 
 	// Servers that the data block is going to be requested to.
 	int32_t replication_factor = curr_dataset->repl_factor;
@@ -4457,7 +4497,21 @@ int32_t unlink_dataset(const char *dataset_uri, int32_t dataset_id, int deep)
 		}
 		else
 		{
+			if (!strncmp((const char *)result, "$ERRIMSS_NO_KEY_AVAIL$", 22) && deep < MAX_RETRIES && TO_RECORD_INTERVALS)
+			{
+				pthread_mutex_unlock(&lock_network);
+				free(result);
+				result = NULL;
+				if (get_malleability_changes((char *)dataset_uri, node_hostname) == 1)
+				{
+					return unlink_dataset(dataset_uri, dataset_id, deep + 1);
+				}
+				slog_error("HERCULES_ERR_UNLINK_DATASET_KEY_NOT_FOUND: %s$0 on server %s", dataset_uri, node_hostname);
+				fprintf(stderr, "HERCULES_ERR_UNLINK_DATASET_KEY_NOT_FOUND: %s$0 on server %s\n", dataset_uri, node_hostname);
+				return -1;
+			}
 			slog_error("HERCULES_ERR_UNLINK_DATASET_SERVER_REJECTED: %s", (char *)result);
+			fprintf(stderr, "HERCULES_ERR_UNLINK_DATASET_SERVER_REJECTED: %s\n", (char *)result);
 			ret = -1;
 			free(result);
 			break;
@@ -4479,6 +4533,10 @@ int32_t ensure_dataset_cached_for_unlink(const char *dataset_uri)
 		slog_error("HERCULES_ERR_ENSURE_UNLINK_CACHE_NULL_URI");
 		fprintf(stderr, "HERCULES_ERR_ENSURE_UNLINK_CACHE_NULL_URI\n");
 		return -1;
+	}
+	if (TO_RECORD_INTERVALS)
+	{
+		get_malleability_changes(dataset_uri, NULL);
 	}
 	dataset_info *ds = NULL;
 	bool force_refresh = (curr_imss.info.session_plcy == LOCAL_ || TO_RECORD_INTERVALS);
@@ -4567,13 +4625,13 @@ int32_t delete_dataset(const char *dataset_uri, int32_t dataset_id, int is_dir)
 
 	size_t msg_length = 0;
 	msg_length = get_recv_data_length(ucp_worker_meta, local_meta_uid);
-	if (msg_length < 0)
-	{
-		pthread_mutex_unlock(&lock_network);
-		perror("HERCULES_ERR_DEL_DATASET_INVALID_MSG_LENGTH");
-		slog_error("HERCULES_ERR_DEL_DATASET_INVALID_MSG_LENGTH");
-		return -1;
-	}
+		if (msg_length == 0 || msg_length == (size_t)-1)
+		{
+			pthread_mutex_unlock(&lock_network);
+			perror("HERCULES_ERR_DEL_DATASET_INVALID_MSG_LENGTH");
+			slog_error("HERCULES_ERR_DEL_DATASET_INVALID_MSG_LENGTH");
+			return -1;
+		}
 
 	// char result[msg_length];
 	void *result = calloc(1, msg_length + 1);
@@ -4937,6 +4995,31 @@ int paths_equal(const char *a, const char *b)
  * @param force_refresh True to bypass the local cache and refresh intervals/views from the metadata server.
  * @return 1 if found in cache (or refreshed in cache), -3 if retrieved from metadata server, -2 if not found, or -1 on error.
  */
+/**
+ * @brief Synchronizes client TopologyViews for a dataset, refreshing endpoints first if the host layout changed.
+ */
+static void sync_imss_topology_for_dataset(const char *dataset_uri)
+{
+	if (!TO_RECORD_INTERVALS)
+	{
+		return;
+	}
+	if (dataset_uri == NULL)
+	{
+		slog_error("HERCULES_ERR_SYNC_TOPOLOGY_FOR_DATASET_INVALID_DATASET_URI");
+		fprintf(stderr, "HERCULES_ERR_SYNC_TOPOLOGY_FOR_DATASET_INVALID_DATASET_URI\n");
+	}
+	int32_t imss_idx = imss_check((char *)dataset_uri);
+	if (imss_idx >= 0 && imssd != NULL && imss_idx < (int32_t)imssd->len)
+	{
+		int32_t sync_ret = sync_topology_views_from_metadata(&g_array_index(imssd, imss, imss_idx));
+		if (sync_ret == -2)
+		{
+			get_malleability_changes(dataset_uri, NULL);
+		}
+	}
+}
+
 int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **dataset_info_, int opened, bool force_refresh)
 {
 	int ret = 0;
@@ -5060,27 +5143,16 @@ int32_t stat_dataset_with_refresh(const char *dataset_uri, dataset_info **datase
 		fresh_dataset->capacity = 0;
 		free(fresh_dataset);
 		pthread_mutex_unlock(&lock_network);
-		if (TO_RECORD_INTERVALS)
-		{
-			int32_t imss_idx = imss_check((char *)dataset_uri);
-			if (imss_idx >= 0 && imssd != NULL && imss_idx < (int32_t)imssd->len)
-			{
-				sync_topology_views_from_metadata(&g_array_index(imssd, imss, imss_idx));
-			}
-		}
+		sync_imss_topology_for_dataset(dataset_uri);
 		*dataset_info_ = dataset_info_aux;
 		slog_debug("Refreshed cached dataset %s from metadata server (num_intervals=%d, owner_server_id=%d)", dataset_info_aux->uri_, dataset_info_aux->num_intervals, dataset_info_aux->owner_server_id);
 		return 1;
 	}
 	pthread_mutex_unlock(&lock_network);
-	if ((opened == 1 || force_refresh) && TO_RECORD_INTERVALS)
-	{
-		int32_t imss_idx = imss_check((char *)dataset_uri);
-		if (imss_idx >= 0 && imssd != NULL && imss_idx < (int32_t)imssd->len)
+		if (opened == 1 || force_refresh)
 		{
-			sync_topology_views_from_metadata(&g_array_index(imssd, imss, imss_idx));
+			sync_imss_topology_for_dataset(dataset_uri);
 		}
-	}
 	// keep the pointer of data.
 	*dataset_info_ = (dataset_info *)data;
 	// memcpy(dataset_info_, data, sizeof(dataset_info));

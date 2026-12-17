@@ -31,10 +31,10 @@ int is_local_server_host(const char *server_host, const char *node_name, const c
 */
 int32_t find_server (int32_t n_servers, int32_t n_msg, const char * fname, int32_t op_type, char server_type, int32_t session_plcy);
 
-int32_t RoundRobin(int32_t n_servers, int32_t n_msg,char *fname);
-// int32_t Buckets(int32_t n_servers, int32_t n_msg,char *fname);
-int32_t Hashed(int32_t n_servers, int32_t n_msg,char *fname);
-int32_t CRC(int32_t n_servers, char *fname, int32_t bytes_);
+int32_t RoundRobin(int32_t n_servers, int32_t n_msg, const char *fname);
+int32_t Buckets(int32_t n_servers, int32_t n_msg, const char *fname);
+int32_t Hashed(int32_t n_servers, int32_t n_msg, const char *fname);
+int32_t CRC(int32_t n_servers, int32_t n_msg, const char *fname, int32_t bytes_);
 void FindNameForPolicy(const char *fname, char *passed_name, char server_type);
 
 

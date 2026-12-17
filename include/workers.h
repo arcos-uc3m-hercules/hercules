@@ -320,6 +320,8 @@ bool is_memory_decommission_in_cooldown(const struct arguments *cfg, int64_t *ou
  */
 void record_memory_decommission_timestamp(std::chrono::steady_clock::time_point decom_tp);
 bool is_block_in_flight(const std::string &key, int32_t current_server_id);
+int execute_unlink_op_on_block(const p_argv *arguments, HierarchicalRecords *hierarchical_map, const std::string &key, uint32_t num_opened, void *address_);
+int try_queue_in_flight_migrating_op(const p_argv *arguments, HierarchicalRecords *hierarchical_map, const std::string &key, uint32_t op_type, uint32_t block_offset, size_t to_read, int is_shared_memory, key_t shm_key, void **address_out, uint64_t *block_size_out);
 int32_t collect_active_rw_servers(imss_info *info, int32_t *active_server_ids);
 void finalize_decommission_on_surviving_server(p_argv *arguments);
 void attend_pending_migrating_reads(p_argv *arguments);

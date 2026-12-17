@@ -5278,10 +5278,9 @@ int handle_unlink_op(p_argv *arguments, const std::string &key, uint32_t block_o
 	void *address_ = NULL;
 	uint64_t block_size_rtvd = 0;
 	HierarchicalRecords *hierarchical_map = arguments->hierarchical_map;
-	const char *response_msg = NULL;
 
 	// "block offset" represent how many processes has the file open.
-	int num_opened = block_offset;
+	uint32_t num_opened = block_offset;
 
 	// check if this is the last link.
 	// this operation was perform by the client by getting the block 0 and then decressing the link number.
@@ -5292,47 +5291,26 @@ int handle_unlink_op(p_argv *arguments, const std::string &key, uint32_t block_o
 	// Check if there was an associated block to the key.
 	if (ret == 0)
 	{
-		// block does not exist.
-		// Send the error code block.
-		ret = send_dynamic_stream(arguments->ucp_worker, arguments->server_ep, err_code, STRING, arguments->worker_uid);
-		if (ret < 0)
+		int queue_rc = try_queue_in_flight_migrating_op(arguments, hierarchical_map, key, UNLINK_OP, num_opened, 0, 0, 0, &address_, &block_size_rtvd);
+		if (queue_rc == 1)
 		{
-			perror("HERCULES_ERR_WORKER_SEND_DYNAMIC_STREAM_READ_NON_EXISTING_BLOCK");
-			slog_error("HERCULES_ERR_WORKER_SEND_DYNAMIC_STREAM_READ_NON_EXISTING_BLOCK");
+			return 0;
 		}
-		return -1;
+		if (queue_rc == 0)
+		{
+			// block does not exist.
+			// Send the error code block.
+			ret = send_dynamic_stream(arguments->ucp_worker, arguments->server_ep, err_code, STRING, arguments->worker_uid);
+			if (ret < 0)
+			{
+				perror("HERCULES_ERR_WORKER_SEND_DYNAMIC_STREAM_READ_NON_EXISTING_BLOCK");
+				slog_error("HERCULES_ERR_WORKER_SEND_DYNAMIC_STREAM_READ_NON_EXISTING_BLOCK");
+			}
+			return -1;
+		}
 	}
 
-	pthread_mutex_lock(&memory_protect);
-	struct stat *header = (struct stat *)address_;
-
-	// decrease the number of links.
-	header->st_nlink--;
-	slog_debug("new number of links=%d, number of opens=%d", header->st_nlink, num_opened);
-
-	// if this is the last link, we put the file in the garbage collector.
-	if (header->st_nlink == 0 && num_opened == 0)
-	{
-		hierarchical_map->HierarchicalMapPutInGarbageCollector(GetBaseUri(key));
-		hierarchical_map->HierarchicalMapCleanGarbageCollector();
-		response_msg = MSG_DELETE_OP;
-	}
-	else
-	{
-		response_msg = MSG_NODELETE_OP;
-	}
-	pthread_mutex_unlock(&memory_protect);
-
-	ret = SendConfirmationMessage(arguments, response_msg);
-	if (ret == 0)
-	{
-		perror("HERCULES_ERR_PUBLISH_DELETEOP");
-		slog_error("HERCULES_ERR_PUBLISH_DELETEOP");
-		return -1;
-	}
-
-	slog_debug("Message sent: %s", response_msg);
-	return 0;
+	return execute_unlink_op_on_block(arguments, hierarchical_map, key, num_opened, address_);
 }
 
 int handle_delete_op(p_argv *arguments, const std::string &key)
@@ -5459,45 +5437,12 @@ int handle_read_operation(p_argv *arguments, std::string &key, uint32_t op_type,
 
 		if (ret == 0)
 		{ // block does not exist.
-			if (is_block_in_flight(key, arguments->args->id))
+			int queue_rc = try_queue_in_flight_migrating_op(arguments, hierarchical_map, key, op_type, block_offset, to_read, is_shared_memory, shm_key, &address_, &block_size_rtvd);
+			if (queue_rc == 1)
 			{
-				std::lock_guard<std::mutex> lock(mutex_pending_migrating_reads);
-				if (decommissioning_active.load(std::memory_order_acquire))
-				{
-					// Re-check if the block arrived before acquiring lock.
-					ret = hierarchical_map->HierarchicalMapGet(key, &address_, &block_size_rtvd);
-					if (ret == 0)
-					{
-						slog_malleability("[READ_OP] In-flight migrating block requested: key=%s. Enqueueing pending read.", key.c_str());
-						PendingMigratingRead pending_read;
-						pending_read.ucp_worker = arguments->ucp_worker;
-						pending_read.server_ep = arguments->server_ep;
-						pending_read.worker_uid = arguments->worker_uid;
-						pending_read.thread_id = arguments->thread_id;
-						pending_read.key = key;
-						pending_read.op_type = op_type;
-						pending_read.block_offset = block_offset;
-						pending_read.to_read = to_read;
-						pending_read.is_shared_memory = is_shared_memory;
-						pending_read.shm_key = shm_key;
-						pending_read.async_io = (arguments->args != NULL) ? arguments->args->async_io : SYNC;
-						pending_migrating_reads.push_back(pending_read);
-						return 0;
-					}
-				}
-				else
-				{
-					// Decommissioning concluded during lock acquisition; re-check if block was stored.
-					ret = hierarchical_map->HierarchicalMapGet(key, &address_, &block_size_rtvd);
-				}
+				return 0;
 			}
-			else if (ret == 0 && decom_target_id.load(std::memory_order_acquire) >= 0)
-			{
-				// Decommissioning might have concluded immediately prior to in-flight check; re-check once.
-				ret = hierarchical_map->HierarchicalMapGet(key, &address_, &block_size_rtvd);
-			}
-
-			if (ret == 0)
+			if (queue_rc == 0)
 			{
 				// Send the error code block.
 				ret = send_dynamic_stream(arguments->ucp_worker, arguments->server_ep, err_code, STRING, arguments->worker_uid);

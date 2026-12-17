@@ -4736,7 +4736,7 @@ int remove(const char *name)
 		{
 			slog_error("HERCULES_ERR_REMOVE_NOT_SUPPORTED_TYPE");
 			perror("HERCULES_ERR_REMOVE_NOT_SUPPORTED_TYPE");
-			ret = -1;
+			ret = -EIO;
 			break;
 		}
 		}
@@ -4747,18 +4747,15 @@ int remove(const char *name)
 			ret = -1;
 			slog_error("[POSIX]. Error Hercules 'remove', errno=%d:%s", errno, strerror(errno));
 		}
-		else if (ret == 0)
+		else
 		{
 			slog_live("[POSIX]. Removing %s from the map", new_path);
 			// remove the file descriptor from the local map.
 			ret_map = map_fd_erase_by_pathname(map_fd, new_path);
 			if (ret_map == -1)
 			{
-				slog_error("[POSIX]. Error Hercules no file descriptor found for the pathname=%s", new_path);
+				slog_debug("[POSIX]. No open file descriptor found for pathname=%s during remove", new_path);
 			}
-		}
-		else
-		{
 			ret = 0;
 		}
 

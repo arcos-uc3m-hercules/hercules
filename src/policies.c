@@ -136,8 +136,23 @@ int32_t set_policy_dataset(dataset_info **dataset)
 // 	return session_plcy;
 // }
 
+static int check_policy_args(const char *policy_name, int32_t n_servers, int32_t n_msg, const char *fname)
+{
+	if (n_servers <= 0 || fname == NULL || n_msg < 0)
+	{
+		slog_error("HERCULES_ERR_POLICY_INVALID_ARGS (%s): n_servers=%d, n_msg=%d, fname=%s", policy_name, n_servers, n_msg, fname ? fname : "(null)");
+		fprintf(stderr, "HERCULES_ERR_POLICY_INVALID_ARGS (%s): n_servers=%d, n_msg=%d, fname=%s\n", policy_name, n_servers, n_msg, fname ? fname : "(null)");
+		return -1;
+	}
+	return 0;
+}
+
 int32_t RoundRobin(int32_t n_servers, int32_t n_msg, const char *fname)
 {
+	if (check_policy_args("RoundRobin", n_servers, n_msg, fname) < 0)
+	{
+		return -1;
+	}
 	int32_t next_server = -1;
 	uint16_t crc_ = 0;
 	crc_ = crc16(fname, strlen(fname));
@@ -152,50 +167,52 @@ int32_t RoundRobin(int32_t n_servers, int32_t n_msg, const char *fname)
 	return next_server;
 }
 
-// int32_t Buckets(int32_t n_servers, int32_t n_msg, char *fname)
-// {
-// 	int32_t next_server = -1;
-// 	uint16_t crc_ = 0;
+int32_t Buckets(int32_t n_servers, int32_t n_msg, const char *fname)
+{
+	if (check_policy_args("Buckets", n_servers, n_msg, fname) < 0)
+	{
+		return -1;
+	}
 
-// 	crc_ = crc16(fname, strlen(fname));
+	int32_t next_server = -1;
+	uint16_t crc_ = crc16(fname, strlen(fname));
 
-// 	// First server that received a block from the current file.
-// 	//  incluir "initial_server" en el dataset.
-// 	uint32_t initial_server = crc_ % n_servers;
+	// First server that received a block from the current file.
+	uint32_t initial_server = crc_ % (uint32_t)n_servers;
+	uint32_t effective_blocks = (uint32_t)n_servers;
 
-// 	if (n_blocks < n_servers)
+	// Number of servers that will be storing one additional block.
+	uint32_t one_more_block = effective_blocks % (uint32_t)n_servers;
 
-// 		n_blocks = n_servers;
+	// Number of blocks that these servers will be storing.
+	uint32_t blocks_srv = (effective_blocks / (uint32_t)n_servers) + 1;
+	uint32_t msg_idx = (uint32_t)n_msg;
 
-// 	// Number of servers that will be storing one additional block.
-// 	uint32_t one_more_block = n_blocks % n_servers;
-
-// 	// Number of blocks that these servers will be storing.
-// 	uint32_t blocks_srv = (n_blocks / n_servers) + 1;
-
-// 	// The block will be handled by those servers storing one more block.
-// 	if (n_msg < (blocks_srv * one_more_block))
-// 	{
-// 		next_server = n_msg / blocks_srv;
-
-// 		next_server = (next_server + initial_server) % n_servers;
-// 	}
-// 	// The block will be handled by those storing one block less.
-// 	else
-// 	{
-// 		next_server = (n_msg - (blocks_srv * one_more_block)) / (blocks_srv - 1);
-
-// 		next_server = (initial_server + one_more_block + next_server) % n_servers;
-// 	}
-// 	return next_server;
-// }
+	// The block will be handled by those servers storing one more block.
+	if (msg_idx < (blocks_srv * one_more_block))
+	{
+		next_server = (int32_t)(((msg_idx / blocks_srv) + initial_server) % (uint32_t)n_servers);
+	}
+	// The block will be handled by those storing one block less.
+	else
+	{
+		uint32_t bucket_offset = (msg_idx - (blocks_srv * one_more_block)) / (blocks_srv - 1);
+		next_server = (int32_t)((initial_server + one_more_block + bucket_offset) % (uint32_t)n_servers);
+	}
+	return next_server;
+}
 
 int32_t Hashed(int32_t n_servers, int32_t n_msg, const char *fname)
 {
+	if (check_policy_args("Hashed", n_servers, n_msg, fname) < 0)
+	{
+		return -1;
+	}
+
 	int32_t next_server = 0;
 	// Key identifying the current to-be-sent file block.
 	char key[strlen(fname) + 64];
-	sprintf(key, "%s%c%d", fname, '$', n_msg);
+	snprintf(key, sizeof(key), "%s%c%d", fname, '$', n_msg);
 
 	uint32_t b = 378551;
 	uint32_t a = 63689;
@@ -206,26 +223,33 @@ int32_t Hashed(int32_t n_servers, int32_t n_msg, const char *fname)
 	// Create the  hash through the messages's content.
 	for (i = 0; i < length; ++i)
 	{
-		hash = hash * a + (key[i]);
+		hash = hash * a + (unsigned char)key[i];
 		a = a * b;
 	}
 
-	next_server = hash % n_servers;
+	next_server = (int32_t)(hash % (uint32_t)n_servers);
 
 	return next_server;
 }
 
-int32_t CRC(int32_t n_servers, const char *fname, int32_t bytes_)
+int32_t CRC(int32_t n_servers, int32_t n_msg, const char *fname, int32_t bytes_)
 {
+	if (check_policy_args("CRC", n_servers, n_msg, fname) < 0)
+	{
+		return -1;
+	}
+
 	int32_t next_server = -1;
 	char key[strlen(fname) + 64];
+	snprintf(key, sizeof(key), "%s%c%d", fname, '$', n_msg);
+
 	switch (bytes_)
 	{
 	case 16:
-		next_server = crc16(key, strlen(key)) % n_servers;
+		next_server = (int32_t)(crc16(key, strlen(key)) % (uint32_t)n_servers);
 		break;
 	case 64:
-		next_server = crc64(0, (unsigned char *)key, strlen(key)) % n_servers;
+		next_server = (int32_t)(crc64(0, (const unsigned char *)key, strlen(key)) % (uint64_t)n_servers);
 		break;
 	}
 	return next_server;
@@ -302,15 +326,16 @@ int32_t find_server(
 	break;
 
 	// Follow a bucketbnn distribution.
-	// case BUCKETS_:
-	// {
-	// 	FindNameForPolicy(fname, passed_name, server_type);
-	// 	if (passed_name != NULL)
-	// 	{
-	// 		next_server = Buckets(n_servers, n_msg, passed_name);
-	// 	}
-	// }
-	// break;
+	case BUCKETS_:
+	{
+		// FindNameForPolicy(fname, passed_name, server_type);
+		// if (passed_name != NULL)
+		// {
+		// 	next_server = Buckets(n_servers, n_msg, passed_name);
+		next_server = Buckets(n_servers, n_msg, fname);
+		// }
+	}
+	break;
 
 	// Follow a hashed distribution.
 	case HASHED_:
@@ -331,7 +356,7 @@ int32_t find_server(
 		// if (passed_name != NULL)
 		// {
 		// 	next_server = CRC(n_servers, passed_name, 16);
-		next_server = CRC(n_servers, fname, 16);
+		next_server = CRC(n_servers, n_msg, fname, 16);
 		// }
 	}
 	break;
@@ -343,7 +368,7 @@ int32_t find_server(
 		// if (passed_name != NULL)
 		// {
 		// 	next_server = CRC(n_servers, passed_name, 64);
-		next_server = CRC(n_servers, fname, 64);
+		next_server = CRC(n_servers, n_msg, fname, 64);
 		// }
 	}
 	break;

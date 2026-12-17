@@ -88,13 +88,14 @@ int32_t map_records::erase_head_element()
 
 int32_t map_records::erase_broadcast_element(std::string key)
 {
+	std::unique_lock<std::mutex> lock(mtx);
 
 	// Map iterator that will be searching for the key.
 	std::map<std::string, std::pair<void *, uint64_t>>::iterator it;
 
-	// // Search for the address related to the key.
+	// Search for the address related to the key.
 	it = buffer_broadcast.find(key);
-	// // Check if the value did exist within the map.
+	// Check if the value did exist within the map.
 	if (it == buffer_broadcast.end())
 	{
 		return 0;
@@ -282,9 +283,21 @@ int32_t map_records::put_broadcast(std::string key, void *address, uint64_t leng
 	std::pair<void *, uint64_t> value(address, length);
 	// Block the access to the map structure.
 	std::unique_lock<std::mutex> lock(mtx);
-	// Add a new couple to the map.
-	slog_debug("Inserting key %s in the broadcast", key.c_str());
-	buffer_broadcast.insert({key, value});
+	auto it = buffer_broadcast.find(key);
+	if (it != buffer_broadcast.end())
+	{
+		if (it->second.first != NULL && it->second.first != address)
+		{
+			free(it->second.first);
+		}
+		it->second = value;
+	}
+	else
+	{
+		// Add a new couple to the map.
+		slog_debug("Inserting key %s in the broadcast", key.c_str());
+		buffer_broadcast.insert({key, value});
+	}
 	cv.notify_one();
 	return 0;
 }
@@ -1204,7 +1217,6 @@ char *map_records::GetDataOfFile(string file_name, uint64_t *file_size_occupied)
  */
 char *map_records::MergeData(off_t *size_of_data, uint32_t num_of_data_servers, off_t file_size, uint64_t block_size)
 {
-	int32_t find = 0;
 	uint64_t block_size_rtvd = 0;
 	off_t total_written_acumulated = 0, total_written_per_server = 0;
 	off_t block_offset = 0;
@@ -1241,19 +1253,21 @@ char *map_records::MergeData(off_t *size_of_data, uint32_t num_of_data_servers, 
 		std::unique_lock<std::mutex> lk(mtx);
 		cv.wait(lk, [this]
 			{ return get_broadcast_size() > 0; });
-		// get the first element of the broadcast map.
+		// Atomically pop the first element from the broadcast map under the lock.
 		auto firstElement = buffer_broadcast.begin();
 		expected_key = firstElement->first;
 		buffer_address = (char *)firstElement->second.first;
 		char *orig_buffer_address = buffer_address;
 		storage_buffer_size = firstElement->second.second;
+		buffer_broadcast.erase(firstElement);
+		lk.unlock();
 
 		slog_debug("key %s has been find, storage_buffer_size=%lu", expected_key.c_str(), storage_buffer_size);
 		// iterate the buffer to get the blocks data.
 		int block_number = -1;
 		total_written_per_server = 0;
 		off_t aux_counter = 0;
-		while (aux_counter < storage_buffer_size)
+		while (buffer_address != NULL && aux_counter + (off_t)sizeof(int) <= (off_t)storage_buffer_size)
 		{
 			// Each block number has been added to the data string.
 			// TODO: block number should be a unsigned long integer.
@@ -1298,8 +1312,6 @@ char *map_records::MergeData(off_t *size_of_data, uint32_t num_of_data_servers, 
 		{
 			free(orig_buffer_address);
 		}
-		// erase the element from the broadcast map.
-		find = erase_broadcast_element(expected_key);
 		indx++;
 		// if all data servers has sent its data, we break the loop.
 		slog_debug("data collected %d/%d", indx, num_of_data_servers);
@@ -1307,15 +1319,7 @@ char *map_records::MergeData(off_t *size_of_data, uint32_t num_of_data_servers, 
 		{
 			flag = 0;
 		}
-		if (find == 0)
-		{
-			slog_debug("key %s has not been deleted in broadcast", expected_key.c_str());
-			continue;
-		}
-		else
-		{
-			slog_debug("key %s has been deleted in broadcast", expected_key.c_str());
-		}
+		slog_debug("key %s has been deleted in broadcast", expected_key.c_str());
 	}
 	slog_debug("Ending merge data.");
 	*size_of_data = (total_written_acumulated > file_size) ? total_written_acumulated : file_size;
@@ -1589,13 +1593,18 @@ int32_t map_records::SnapshotProducer(uint64_t block_size, const char *snapshot_
 				continue;
 			}
 
+			file_size = stats->st_size;
+			if (file_size <= 0)
+			{
+				slog_debug("[SnapshotProducer] Skipping %s because file_size=%ld <= 0", expected_uri, (long)file_size);
+				continue;
+			}
+
 			ensure_inter_backend_connected(args.imss_uri);
 
 			char broadcast_request[PATH_MAX + 1024];
 			sprintf(broadcast_request, "BROADCAST %s %d", expected_uri, args.id);
 			SendBroadcastMessage(args.id, active_data_servers, broadcast_request);
-
-			file_size = stats->st_size;
 
 			uint64_t file_size_occupied = 0;
 			slog_debug("[SnapshotProducer] Performing Snapshot for file %s on data server %d", expected_uri, args.id);
@@ -1613,7 +1622,8 @@ int32_t map_records::SnapshotProducer(uint64_t block_size, const char *snapshot_
 			if (full_data_from_file == NULL)
 			{
 				slog_error("HERCULES_ERR_MERGE_DATA_SNAPSHOT: file %s", file_name.c_str());
-				if (data_ != NULL)
+				int erased = erase_broadcast_element((string)expected_key_format);
+				if (erased == 1 && data_ != NULL)
 				{
 					free(data_);
 				}
@@ -1912,13 +1922,18 @@ int32_t map_records::Checkpoint(uint64_t block_size, const char *checkpoint_dir,
 					}
 				}
 
+				file_size = stats->st_size;
+				if (file_size <= 0)
+				{
+					slog_debug("[Checkpoint] Skipping %s because file_size=%ld <= 0", expected_uri, (long)file_size);
+					continue;
+				}
+
 				ensure_inter_backend_connected(args.imss_uri);
 				// Send the message to all servers.
 				char broadcast_request[PATH_MAX + 1024];
 				sprintf(broadcast_request, "BROADCAST %s %d", expected_uri, args.id);
 				SendBroadcastMessage(args.id, active_data_servers, broadcast_request);
-
-				file_size = stats->st_size;
 
 				uint64_t file_size_occupied = 0;
 				// This server add their data.
@@ -1940,7 +1955,8 @@ int32_t map_records::Checkpoint(uint64_t block_size, const char *checkpoint_dir,
 					fprintf(stderr, "Data from file %s has not been merge in server %d\n", file_name.c_str(), args.id);
 					slog_error("HERCULES_ERR_MERGE_DATA_SNAPSHOT");
 					perror("HERCULES_ERR_MERGE_DATA_SNAPSHOT");
-					if (data_ != NULL)
+					int erased = erase_broadcast_element((string)expected_key_format);
+					if (erased == 1 && data_ != NULL)
 					{
 						free(data_);
 					}

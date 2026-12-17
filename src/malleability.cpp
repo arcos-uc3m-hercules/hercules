@@ -361,7 +361,101 @@ int shutdown_connected_data_servers(void)
 }
 
 /**
- * @brief Fulfills all client read requests held while waiting for blocks to migrate from a decommissioned server.
+ * @brief Decrements link count on block 0 and schedules garbage collection if unlinked and unreferenced.
+ */
+int execute_unlink_op_on_block(const p_argv *arguments, HierarchicalRecords *hierarchical_map, const std::string &key, uint32_t num_opened, void *address_)
+{
+	const char *response_msg = NULL;
+
+	pthread_mutex_lock(&memory_protect);
+	struct stat *header = (struct stat *)address_;
+
+	// Decrease the number of links.
+	header->st_nlink--;
+	slog_debug("new number of links=%d, number of opens=%u", header->st_nlink, num_opened);
+
+	// If this is the last link, put the file in the garbage collector.
+	if (header->st_nlink == 0 && num_opened == 0)
+	{
+		hierarchical_map->HierarchicalMapPutInGarbageCollector(GetBaseUri(key));
+		hierarchical_map->HierarchicalMapCleanGarbageCollector();
+		response_msg = MSG_DELETE_OP;
+	}
+	else
+	{
+		response_msg = MSG_NODELETE_OP;
+	}
+	pthread_mutex_unlock(&memory_protect);
+
+	int ret = SendConfirmationMessage(arguments, response_msg);
+	if (ret == 0)
+	{
+		perror("HERCULES_ERR_PUBLISH_DELETEOP");
+		slog_error("HERCULES_ERR_PUBLISH_DELETEOP");
+		return -1;
+	}
+
+	slog_debug("Message sent: %s", response_msg);
+	return 0;
+}
+
+/**
+ * @brief Holds a missing READ_OP or UNLINK_OP if its target block is currently migrating during decommissioning.
+ *
+ * @return 1 if queued, 2 if block arrived on re-check (*address_out populated), or 0 if still missing and not in flight.
+ */
+int try_queue_in_flight_migrating_op(const p_argv *arguments, HierarchicalRecords *hierarchical_map, const std::string &key, uint32_t op_type, uint32_t block_offset, size_t to_read, int is_shared_memory, key_t shm_key, void **address_out, uint64_t *block_size_out)
+{
+	if (arguments == NULL || arguments->args == NULL || hierarchical_map == NULL)
+	{
+		slog_error("HERCULES_ERR_QUEUE_IN_FLIGHT_MIGRATING_OP_INVALID_PARAMS");
+		fprintf(stderr, "HERCULES_ERR_QUEUE_IN_FLIGHT_MIGRATING_OP_INVALID_PARAMS\n");
+		return 0;
+	}
+
+	int32_t ret = 0;
+	if (is_block_in_flight(key, arguments->args->id))
+	{
+		std::lock_guard<std::mutex> lock(mutex_pending_migrating_reads);
+		if (decommissioning_active.load(std::memory_order_acquire))
+		{
+			// Re-check if the block arrived before acquiring lock.
+			ret = hierarchical_map->HierarchicalMapGet(key, address_out, block_size_out);
+			if (ret == 0)
+			{
+				slog_malleability("[OP=%u] In-flight migrating block requested: key=%s. Enqueueing pending operation.", op_type, key.c_str());
+				PendingMigratingRead pending_op;
+				pending_op.ucp_worker = arguments->ucp_worker;
+				pending_op.server_ep = arguments->server_ep;
+				pending_op.worker_uid = arguments->worker_uid;
+				pending_op.thread_id = arguments->thread_id;
+				pending_op.key = key;
+				pending_op.op_type = op_type;
+				pending_op.block_offset = block_offset;
+				pending_op.to_read = to_read;
+				pending_op.is_shared_memory = is_shared_memory;
+				pending_op.shm_key = shm_key;
+				pending_op.async_io = arguments->args->async_io;
+				pending_migrating_reads.push_back(pending_op);
+				return 1;
+			}
+			return 2;
+		}
+		// Decommissioning concluded during lock acquisition; re-check if block was stored.
+		ret = hierarchical_map->HierarchicalMapGet(key, address_out, block_size_out);
+		return (ret != 0) ? 2 : 0;
+	}
+	else if (decom_target_id.load(std::memory_order_acquire) >= 0)
+	{
+		// Decommissioning might have concluded immediately prior to in-flight check; re-check once.
+		ret = hierarchical_map->HierarchicalMapGet(key, address_out, block_size_out);
+		return (ret != 0) ? 2 : 0;
+	}
+	return 0;
+}
+
+/**
+ * @brief Fulfills all client read and unlink requests held while waiting for blocks to migrate from a decommissioned server.
  *
  * @param arguments Thread arguments containing hierarchical map pointer and worker context.
  */
@@ -408,6 +502,27 @@ void attend_pending_migrating_reads(p_argv *arguments)
 		void *address_ = NULL;
 		uint64_t block_size_rtvd = 0;
 		int32_t ret = hierarchical_map->HierarchicalMapGet(req.key, &address_, &block_size_rtvd);
+		auto make_pending_arg = [&req]() {
+			p_argv arg{};
+			arg.ucp_worker = req.ucp_worker;
+			arg.server_ep = req.server_ep;
+			arg.worker_uid = req.worker_uid;
+			return arg;
+		};
+
+		if (req.op_type == UNLINK_OP)
+		{
+			if (ret != 0 && address_ != NULL)
+			{
+				p_argv pending_arg = make_pending_arg();
+				execute_unlink_op_on_block(&pending_arg, hierarchical_map, req.key, req.block_offset, address_);
+			}
+			else
+			{
+				send_dynamic_stream(req.ucp_worker, req.server_ep, err_code, STRING, req.worker_uid);
+			}
+			continue;
+		}
 
 		if (ret != 0 && address_ != NULL && block_size_rtvd > req.block_offset)
 		{
@@ -424,11 +539,7 @@ void attend_pending_migrating_reads(p_argv *arguments)
 				{
 					unlinkSM(content);
 				}
-				p_argv pending_arg;
-				memset(&pending_arg, 0, sizeof(pending_arg));
-				pending_arg.ucp_worker = req.ucp_worker;
-				pending_arg.server_ep = req.server_ep;
-				pending_arg.worker_uid = req.worker_uid;
+				p_argv pending_arg = make_pending_arg();
 				SendConfirmationMessage(&pending_arg, resp);
 			}
 			else
